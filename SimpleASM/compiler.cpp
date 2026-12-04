@@ -522,6 +522,104 @@ static void rejectStaticallyInvalidOperations(
     }
 }
 
+// ----------------------------------------------------------------------------
+// Little-endian byte helpers and ELF image layout shared by the native
+// (x86-64 and AArch64) code generators.
+// ----------------------------------------------------------------------------
+
+static constexpr uint16_t ElfMachineX86_64 = 0x3E;
+static constexpr uint16_t ElfMachineAArch64 = 183;
+static constexpr std::size_t ElfPageSize = 0x1000;
+
+static void append32(std::vector<uint8_t>& output, uint32_t value) {
+    for (unsigned int shift = 0; shift < 32; shift += 8) {
+        output.push_back(static_cast<uint8_t>(value >> shift));
+    }
+}
+
+static void append64(std::vector<uint8_t>& output, uint64_t value) {
+    for (unsigned int shift = 0; shift < 64; shift += 8) {
+        output.push_back(static_cast<uint8_t>(value >> shift));
+    }
+}
+
+static void write16(std::vector<uint8_t>& output, std::size_t offset, uint16_t value) {
+    for (unsigned int shift = 0; shift < 16; shift += 8) {
+        output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
+    }
+}
+
+static void write32(std::vector<uint8_t>& output, std::size_t offset, uint32_t value) {
+    for (unsigned int shift = 0; shift < 32; shift += 8) {
+        output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
+    }
+}
+
+static void write64(std::vector<uint8_t>& output, std::size_t offset, uint64_t value) {
+    for (unsigned int shift = 0; shift < 64; shift += 8) {
+        output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
+    }
+}
+
+static std::size_t alignTo(std::size_t value, std::size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+// Builds a static ELF64 little-endian ET_EXEC image with two PT_LOAD segments:
+// an RX segment covering the ELF headers and machine code, and a separate
+// page-aligned RW segment for program data. Fixups that depend on
+// dataFileOffset must already be resolved in code.
+static std::vector<uint8_t> buildStaticElfImage(uint16_t machine, uint64_t imageBase,
+                                                std::size_t codeFileOffset,
+                                                std::size_t dataFileOffset,
+                                                const std::vector<uint8_t>& code,
+                                                const std::vector<uint8_t>& data) {
+    const std::size_t fileSize = dataFileOffset + data.size();
+    std::vector<uint8_t> image(fileSize, 0);
+
+    // ELF identification: ELFCLASS64, ELFDATA2LSB, EV_CURRENT, System V ABI.
+    image[0] = 0x7F;
+    image[1] = 'E';
+    image[2] = 'L';
+    image[3] = 'F';
+    image[4] = 2;
+    image[5] = 1;
+    image[6] = 1;
+    write16(image, 16, 2); // ET_EXEC
+    write16(image, 18, machine);
+    write32(image, 20, 1);
+    write64(image, 24, imageBase + codeFileOffset);
+    write64(image, 32, 64); // Program-header table follows ELF header.
+    write16(image, 52, 64);
+    write16(image, 54, 56);
+    write16(image, 56, 2);
+
+    // RX load segment includes the ELF headers and machine code.
+    write32(image, 64, 1); // PT_LOAD
+    write32(image, 68, 5); // PF_R | PF_X
+    write64(image, 72, 0);
+    write64(image, 80, imageBase);
+    write64(image, 88, imageBase);
+    write64(image, 96, codeFileOffset + code.size());
+    write64(image, 104, codeFileOffset + code.size());
+    write64(image, 112, ElfPageSize);
+
+    // Writable data is page-aligned and remains separate from code.
+    const std::size_t dataHeader = 64 + 56;
+    write32(image, dataHeader, 1); // PT_LOAD
+    write32(image, dataHeader + 4, 6); // PF_R | PF_W
+    write64(image, dataHeader + 8, dataFileOffset);
+    write64(image, dataHeader + 16, imageBase + dataFileOffset);
+    write64(image, dataHeader + 24, imageBase + dataFileOffset);
+    write64(image, dataHeader + 32, data.size());
+    write64(image, dataHeader + 40, data.size());
+    write64(image, dataHeader + 48, ElfPageSize);
+
+    std::copy(code.begin(), code.end(), image.begin() + codeFileOffset);
+    std::copy(data.begin(), data.end(), image.begin() + dataFileOffset);
+    return image;
+}
+
 class X86CodeGenerator {
     private:
         struct RipFixup {
@@ -558,18 +656,6 @@ class X86CodeGenerator {
             output.push_back(value);
         }
 
-        static void append32(std::vector<uint8_t>& output, uint32_t value) {
-            for (unsigned int shift = 0; shift < 32; shift += 8) {
-                output.push_back(static_cast<uint8_t>(value >> shift));
-            }
-        }
-
-        static void append64(std::vector<uint8_t>& output, uint64_t value) {
-            for (unsigned int shift = 0; shift < 64; shift += 8) {
-                output.push_back(static_cast<uint8_t>(value >> shift));
-            }
-        }
-
         static uint32_t signed32Bits(int64_t value, const std::string& context) {
             if (value < INT32_MIN || value > INT32_MAX) {
                 throw std::invalid_argument(context + " does not fit an x86-64 signed 32-bit displacement");
@@ -582,24 +668,6 @@ class X86CodeGenerator {
                 throw std::logic_error("Invalid x86-64 fixup offset");
             }
             for (unsigned int shift = 0; shift < 32; shift += 8) {
-                output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
-            }
-        }
-
-        static void write16(std::vector<uint8_t>& output, std::size_t offset, uint16_t value) {
-            for (unsigned int shift = 0; shift < 16; shift += 8) {
-                output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
-            }
-        }
-
-        static void write32(std::vector<uint8_t>& output, std::size_t offset, uint32_t value) {
-            for (unsigned int shift = 0; shift < 32; shift += 8) {
-                output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
-            }
-        }
-
-        static void write64(std::vector<uint8_t>& output, std::size_t offset, uint64_t value) {
-            for (unsigned int shift = 0; shift < 64; shift += 8) {
                 output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
             }
         }
@@ -1406,57 +1474,10 @@ class X86CodeGenerator {
             }
         }
 
-        static std::size_t alignTo(std::size_t value, std::size_t alignment) {
-            return (value + alignment - 1) & ~(alignment - 1);
-        }
-
         std::vector<uint8_t> buildElf() {
-            const std::size_t dataFileOffset = alignTo(CodeFileOffset + code_.size(), 0x1000);
+            const std::size_t dataFileOffset = alignTo(CodeFileOffset + code_.size(), ElfPageSize);
             resolveFixups(dataFileOffset);
-            const std::size_t fileSize = dataFileOffset + data_.size();
-            std::vector<uint8_t> image(fileSize, 0);
-
-            // ELF64, little-endian, System V ABI, ET_EXEC for x86-64.
-            image[0] = 0x7F;
-            image[1] = 'E';
-            image[2] = 'L';
-            image[3] = 'F';
-            image[4] = 2;
-            image[5] = 1;
-            image[6] = 1;
-            write16(image, 16, 2); // ET_EXEC
-            write16(image, 18, 0x3E); // EM_X86_64
-            write32(image, 20, 1);
-            write64(image, 24, ImageBase + CodeFileOffset);
-            write64(image, 32, 64); // Program-header table follows ELF header.
-            write16(image, 52, 64);
-            write16(image, 54, 56);
-            write16(image, 56, 2);
-
-            // RX load segment includes the ELF headers and machine code.
-            write32(image, 64, 1); // PT_LOAD
-            write32(image, 68, 5); // PF_R | PF_X
-            write64(image, 72, 0);
-            write64(image, 80, ImageBase);
-            write64(image, 88, ImageBase);
-            write64(image, 96, CodeFileOffset + code_.size());
-            write64(image, 104, CodeFileOffset + code_.size());
-            write64(image, 112, 0x1000);
-
-            // Writable data is page-aligned and remains separate from code.
-            const std::size_t dataHeader = 64 + 56;
-            write32(image, dataHeader, 1);
-            write32(image, dataHeader + 4, 6); // PF_R | PF_W
-            write64(image, dataHeader + 8, dataFileOffset);
-            write64(image, dataHeader + 16, ImageBase + dataFileOffset);
-            write64(image, dataHeader + 24, ImageBase + dataFileOffset);
-            write64(image, dataHeader + 32, data_.size());
-            write64(image, dataHeader + 40, data_.size());
-            write64(image, dataHeader + 48, 0x1000);
-
-            std::copy(code_.begin(), code_.end(), image.begin() + CodeFileOffset);
-            std::copy(data_.begin(), data_.end(), image.begin() + dataFileOffset);
-            return image;
+            return buildStaticElfImage(ElfMachineX86_64, ImageBase, CodeFileOffset, dataFileOffset, code_, data_);
         }
 
     public:
@@ -1517,36 +1538,6 @@ class ARMCodeGenerator {
         std::size_t programDataSize_ = 0;
         std::size_t conditionOffset_ = 0;
         std::size_t snapshotOffset_ = 0;
-
-        static void append32(std::vector<uint8_t>& output, uint32_t value) {
-            for (unsigned int shift = 0; shift < 32; shift += 8) {
-                output.push_back(static_cast<uint8_t>(value >> shift));
-            }
-        }
-
-        static void append64(std::vector<uint8_t>& output, uint64_t value) {
-            for (unsigned int shift = 0; shift < 64; shift += 8) {
-                output.push_back(static_cast<uint8_t>(value >> shift));
-            }
-        }
-
-        static void write16(std::vector<uint8_t>& output, std::size_t offset, uint16_t value) {
-            for (unsigned int shift = 0; shift < 16; shift += 8) {
-                output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
-            }
-        }
-
-        static void write32(std::vector<uint8_t>& output, std::size_t offset, uint32_t value) {
-            for (unsigned int shift = 0; shift < 32; shift += 8) {
-                output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
-            }
-        }
-
-        static void write64(std::vector<uint8_t>& output, std::size_t offset, uint64_t value) {
-            for (unsigned int shift = 0; shift < 64; shift += 8) {
-                output[offset + shift / 8] = static_cast<uint8_t>(value >> shift);
-            }
-        }
 
         static const Operand& operandAt(const Instruction& instruction, std::size_t index) {
             if (index >= instruction.operands.size()) {
@@ -2265,54 +2256,10 @@ class ARMCodeGenerator {
             }
         }
 
-        static std::size_t alignTo(std::size_t value, std::size_t alignment) {
-            return (value + alignment - 1) & ~(alignment - 1);
-        }
-
         std::vector<uint8_t> buildElf() {
-            const std::size_t dataFileOffset = alignTo(CodeFileOffset + code_.size(), 0x1000);
+            const std::size_t dataFileOffset = alignTo(CodeFileOffset + code_.size(), ElfPageSize);
             resolveFixups(dataFileOffset);
-            const std::size_t fileSize = dataFileOffset + data_.size();
-            std::vector<uint8_t> image(fileSize, 0);
-
-            image[0] = 0x7F;
-            image[1] = 'E';
-            image[2] = 'L';
-            image[3] = 'F';
-            image[4] = 2;
-            image[5] = 1;
-            image[6] = 1;
-            write16(image, 16, 2); // ET_EXEC
-            write16(image, 18, 183); // EM_AARCH64
-            write32(image, 20, 1);
-            write64(image, 24, ImageBase + CodeFileOffset);
-            write64(image, 32, 64);
-            write16(image, 52, 64);
-            write16(image, 54, 56);
-            write16(image, 56, 2);
-
-            write32(image, 64, 1); // RX PT_LOAD
-            write32(image, 68, 5);
-            write64(image, 72, 0);
-            write64(image, 80, ImageBase);
-            write64(image, 88, ImageBase);
-            write64(image, 96, CodeFileOffset + code_.size());
-            write64(image, 104, CodeFileOffset + code_.size());
-            write64(image, 112, 0x1000);
-
-            const std::size_t dataHeader = 64 + 56;
-            write32(image, dataHeader, 1); // RW PT_LOAD
-            write32(image, dataHeader + 4, 6);
-            write64(image, dataHeader + 8, dataFileOffset);
-            write64(image, dataHeader + 16, ImageBase + dataFileOffset);
-            write64(image, dataHeader + 24, ImageBase + dataFileOffset);
-            write64(image, dataHeader + 32, data_.size());
-            write64(image, dataHeader + 40, data_.size());
-            write64(image, dataHeader + 48, 0x1000);
-
-            std::copy(code_.begin(), code_.end(), image.begin() + CodeFileOffset);
-            std::copy(data_.begin(), data_.end(), image.begin() + dataFileOffset);
-            return image;
+            return buildStaticElfImage(ElfMachineAArch64, ImageBase, CodeFileOffset, dataFileOffset, code_, data_);
         }
 
     public:
