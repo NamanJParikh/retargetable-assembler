@@ -86,7 +86,6 @@ struct Program {
 enum class Architecture {
     X86,
     ARM,
-    IBMZ,
     // emulator
     Python,
 };
@@ -2287,14 +2286,6 @@ class ARMEmitter final : public Emitter {
         }
 };
 
-class IBMZEmitter final : public Emitter {
-    public:
-        std::vector<uint8_t> emit(const Program& program) const override {
-            (void)program;
-            throw std::logic_error("IBM Z emitter is not implemented");
-        }
-};
-
 class PythonEmitter final : public Emitter {
     public:
         std::vector<uint8_t> emit(const Program& program) const override {
@@ -2429,8 +2420,6 @@ std::unique_ptr<Emitter> createEmitter(Architecture architecture,
             return std::make_unique<X86Emitter>(x86StateSnapshotFd);
         case Architecture::ARM:
             return std::make_unique<ARMEmitter>(armStateSnapshotFd);
-        case Architecture::IBMZ:
-            return std::make_unique<IBMZEmitter>();
         case Architecture::Python:
             return std::make_unique<PythonEmitter>();
     }
@@ -3058,9 +3047,6 @@ static std::optional<Architecture> parseArchitecture_(const std::string& value) 
     if (value == "arm" || value == "ARM") {
         return Architecture::ARM;
     }
-    if (value == "ibmz" || value == "IBMZ") {
-        return Architecture::IBMZ;
-    }
     if (value == "python" || value == "Python") {
         return Architecture::Python;
     }
@@ -3185,9 +3171,7 @@ int main(int argc, char* argv[]) {
         printUsage_(argv[0]);
         return 1;
     }
-    if (!outputFile.empty() && (!target.has_value() ||
-        (*target != Architecture::Python && *target != Architecture::X86 &&
-         *target != Architecture::ARM))) {
+    if (!outputFile.empty() && !target.has_value()) {
         std::cerr << "--output is only supported with --emit python, x86, or arm\n";
         return 1;
     }
@@ -3207,53 +3191,47 @@ int main(int argc, char* argv[]) {
         if (target.has_value()) {
             const auto emitter = createEmitter(*target, x86StateSnapshotFd, armStateSnapshotFd);
             const auto output = emitter->emit(program);
-            if (*target == Architecture::Python || *target == Architecture::X86 ||
-                *target == Architecture::ARM) {
-                std::filesystem::path defaultOutputPath(sourceFile);
-                defaultOutputPath.replace_extension(*target == Architecture::Python ? ".py" : ".out");
-                const std::filesystem::path outputPath = outputFile.empty()
-                    ? defaultOutputPath : std::filesystem::path(outputFile);
-                if (std::filesystem::absolute(outputPath).lexically_normal() ==
-                    std::filesystem::absolute(sourceFile).lexically_normal()) {
-                    throw std::runtime_error("Output file must not overwrite the source file");
-                }
+            std::filesystem::path defaultOutputPath(sourceFile);
+            defaultOutputPath.replace_extension(*target == Architecture::Python ? ".py" : ".out");
+            const std::filesystem::path outputPath = outputFile.empty()
+                ? defaultOutputPath : std::filesystem::path(outputFile);
+            if (std::filesystem::absolute(outputPath).lexically_normal() ==
+                std::filesystem::absolute(sourceFile).lexically_normal()) {
+                throw std::runtime_error("Output file must not overwrite the source file");
+            }
 
-                std::ofstream file(outputPath, std::ios::binary);
-                if (!file.is_open()) {
-                    throw std::runtime_error("Could not open output file: " + outputPath.string());
+            std::ofstream file(outputPath, std::ios::binary);
+            if (!file.is_open()) {
+                throw std::runtime_error("Could not open output file: " + outputPath.string());
+            }
+            file.write(reinterpret_cast<const char*>(output.data()),
+                       static_cast<std::streamsize>(output.size()));
+            if (!file) {
+                throw std::runtime_error("Could not write output file: " + outputPath.string());
+            }
+            file.close();
+            if (!file) {
+                throw std::runtime_error("Could not close output file: " + outputPath.string());
+            }
+            if (*target == Architecture::X86 || *target == Architecture::ARM) {
+                std::error_code permissionError;
+                std::filesystem::permissions(outputPath,
+                    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                    std::filesystem::perms::owner_exec | std::filesystem::perms::group_read |
+                    std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                    std::filesystem::perms::others_exec,
+                    std::filesystem::perm_options::replace, permissionError);
+                if (permissionError) {
+                    throw std::runtime_error("Could not make executable file executable: " +
+                                             permissionError.message());
                 }
-                file.write(reinterpret_cast<const char*>(output.data()),
-                           static_cast<std::streamsize>(output.size()));
-                if (!file) {
-                    throw std::runtime_error("Could not write output file: " + outputPath.string());
-                }
-                file.close();
-                if (!file) {
-                    throw std::runtime_error("Could not close output file: " + outputPath.string());
-                }
-                if (*target == Architecture::X86 || *target == Architecture::ARM) {
-                    std::error_code permissionError;
-                    std::filesystem::permissions(outputPath,
-                        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
-                        std::filesystem::perms::owner_exec | std::filesystem::perms::group_read |
-                        std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
-                        std::filesystem::perms::others_exec,
-                        std::filesystem::perm_options::replace, permissionError);
-                    if (permissionError) {
-                        throw std::runtime_error("Could not make executable file executable: " +
-                                                 permissionError.message());
-                    }
-                    std::cerr << (*target == Architecture::X86
-                        ? "Wrote x86-64 Linux executable: "
-                        : "Wrote AArch64 Linux executable: ")
-                              << outputPath.string() << '\n';
-                    return 0;
-                }
-                std::cerr << "Wrote Python emulator: " << outputPath.string() << '\n';
+                std::cerr << (*target == Architecture::X86
+                    ? "Wrote x86-64 Linux executable: "
+                    : "Wrote AArch64 Linux executable: ")
+                          << outputPath.string() << '\n';
                 return 0;
             }
-            std::cout.write(reinterpret_cast<const char*>(output.data()),
-                            static_cast<std::streamsize>(output.size()));
+            std::cerr << "Wrote Python emulator: " << outputPath.string() << '\n';
             return 0;
         }
 
