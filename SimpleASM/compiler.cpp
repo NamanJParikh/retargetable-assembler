@@ -2509,16 +2509,6 @@ class Parser {
             return program;
         }
 
-        std::vector<std::string> lexLine_(const std::string& line) {
-            std::istringstream stream(line);
-            std::string token;
-            std::vector<std::string> tokens;
-            while (stream >> token) {
-                tokens.push_back(token);
-            }
-            return tokens;
-        }
-
         static const std::map<std::string, Opcode>& opcodeTable_() {
             static const std::map<std::string, Opcode> opcodes = {
                 {"DEF", Opcode::DEF}, {"LI", Opcode::LI}, {"LR", Opcode::LR}, {"LA", Opcode::LA},
@@ -2961,7 +2951,7 @@ class Parser {
 };
 
 // ============================================================================
-// Temp. Parser CLI Entry Point
+// Program Printer and CLI Entry Point
 // ============================================================================
 
 static std::string registerName(Register reg) {
