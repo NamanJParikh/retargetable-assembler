@@ -74,10 +74,15 @@ formed from a label or from a register. A numeric address operand such as
 `LMU R0, d8, d1` is an error. Addresses can use displacement with a register. Syntax for displacement is [Rx + I] or [Rx - I], 
 where Rx is a register and I is an immediate value. The address is then the 
 address contained in Rx adjusted by the value I as specified. Simply addressing
-[Rx] takes the address to be the contents of Rx. Additionally, each line of code 
-can be labelled. These labels can then be referenced as addresses, with or without
-a displacement: `LABEL`, `LABEL + I`, or `LABEL - I`. Labels do not need to be
+[Rx] takes the address to be the contents of Rx. Labels on `.DATA` entries
+and on `DEF` lines can also be referenced as addresses, with or without a
+displacement: `LABEL`, `LABEL + I`, or `LABEL - I`. Labels do not need to be
 enclosed in brackets.
+
+Labels on executable instructions (code labels) can only be used as branch
+targets in `BRU` and `BRC`. Using a code label as an address operand, for
+example in `LA`, `LMU`, `LMS`, `ST` or `WRTE`, is an error. Likewise, a data
+or `DEF` label cannot be a branch target.
 
 ## Return Codes
 
@@ -159,7 +164,8 @@ anything from -2^63 to 2^64 - 1 is accepted and stored as a two's-complement
 contain only uppercase letters, digits, or underscores. Non-comment content
 before a section declaration and duplicate labels also produce parser errors.
 The parser validates instruction operand counts and types and resolves data
-and code label references before returning a program.
+and code label references before returning a program. Address operands must
+name a `.DATA` or `DEF` label, and branch targets must name a code label.
 
 `DEF` in the code section is treated as a data definition rather than an
 executable instruction. Its immediate is appended to the program's data section;

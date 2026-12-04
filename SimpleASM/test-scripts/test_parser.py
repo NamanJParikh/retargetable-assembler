@@ -136,6 +136,11 @@ INVALID_SOURCES = {
     "condition_code_out_of_range": (".CODE\nX BRC X, 100\n", "BRC operand 2 must be a condition code"),
     "duplicate_code_label": (".CODE\nX LI R0, d1\nX LI R0, d1\n", "Duplicate label:"),
     "duplicate_def_and_code_label": (".CODE\nX DEF d1\nX EXIT\n", "Duplicate label:"),
+    "code_label_as_la_address": (".CODE\nX LA R0, X\n", "Unknown data label in address:"),
+    "code_label_as_load_address": (".CODE\nX LMU R0, X, d1\n", "Unknown data label in address:"),
+    "code_label_as_store_address": (".CODE\nX ST R0, X + d1, d1\n", "Unknown data label in address:"),
+    "code_label_as_text_address": (".CODE\nX WRTE X\n", "Unknown data label in address:"),
+    "branch_to_def_label": (".CODE\nX DEF d1\nBRU X\n", "Unknown code label:"),
     "branch_to_data_label": (".DATA\nA d1\n.CODE\nBRU A\n", "Unknown code label:"),
 }
 
