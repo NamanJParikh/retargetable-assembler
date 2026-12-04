@@ -1,0 +1,11 @@
+{
+  "stdout": "  two  spaces  a, b\nb\ntruncunc\n",
+  "stderr": "",
+  "exit_status": 0,
+  "registers": {
+    "R0": 0,
+    "R1": 0,
+    "R2": "data+30"
+  },
+  "storage_hex": "202074776f202073706163657320200000612c2062000a000000000000007472756e6300746500"
+}

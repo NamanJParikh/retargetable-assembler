@@ -1,0 +1,9 @@
+* A store through a copied LA-derived base that partly overlaps the end of storage.
+.DATA
+CELL    d0
+.CODE
+        LA      R1, CELL + d4
+        LR      R2, R1
+        LI      R0, d0
+        ST      R0, [R2], d8
+        EXIT

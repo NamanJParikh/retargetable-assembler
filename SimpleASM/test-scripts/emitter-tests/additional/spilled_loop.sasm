@@ -1,0 +1,26 @@
+* A loop whose counters and accumulator live in spilled registers: sum of
+* 1..1000 = 500500, and a nested loop computing 37 * 23 by repeated addition.
+.CODE
+        LI      R15, d0
+        LI      R14, d1
+        LI      R13, d1000
+        LI      R12, d1
+OUTER   ADD     R15, R14
+        ADD     R14, R12
+        CMP     R14, R13
+        BRC     OUTER, 01
+        BRC     OUTER, 00
+        LI      R11, d0
+        LI      R10, d0
+        LI      R9, d23
+ROW     LI      R1, d0
+COL     ADDI    R11, d1
+        ADDI    R1, d1
+        LI      R2, d37
+        CMP     R1, R2
+        BRC     COL, 01
+        ADDI    R10, d1
+        CMP     R10, R9
+        BRC     ROW, 01
+        LI      R0, d0
+        EXIT

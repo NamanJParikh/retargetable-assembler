@@ -1,0 +1,29 @@
+* SPEC: LMU/LMS/ST accept any width n from 1 to 8 bytes. This covers the
+* widths 3, 5, 6 and 7, with and without sign extension, and checks that
+* stores leave the bytes beyond n untouched.
+.DATA
+SRC     x00F1F2F3F4F5F6F7
+OUT3    x1111111111111111
+OUT5    x1111111111111111
+OUT6    x1111111111111111
+OUT7    x1111111111111111
+.CODE
+        LMU     R1, SRC, d3
+        LMS     R2, SRC, d3
+        LMU     R3, SRC, d5
+        LMS     R4, SRC, d5
+        LMU     R5, SRC, d6
+        LMS     R6, SRC, d6
+        LMU     R7, SRC, d7
+        LMS     R8, SRC, d7
+        LMS     R9, SRC + d1, d3
+        LMU     R10, SRC + d5, d3
+        LI      R11, x0102030405060708
+        ST      R11, OUT3, d3
+        ST      R11, OUT5, d5
+        ST      R11, OUT6, d6
+        ST      R11, OUT7, d7
+        LMS     R12, SRC + d4, d4
+        LMU     R13, SRC + d1, d7
+        LI      R0, d0
+        EXIT

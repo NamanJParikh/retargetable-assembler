@@ -1,0 +1,9 @@
+{
+  "stdout": "",
+  "stderr": "",
+  "exit_status": 255,
+  "registers": {
+    "R0": 18446744073709551615
+  },
+  "storage_hex": ""
+}

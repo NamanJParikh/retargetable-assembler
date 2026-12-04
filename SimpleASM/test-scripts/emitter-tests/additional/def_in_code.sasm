@@ -1,0 +1,19 @@
+* SPEC: DEF in .CODE appends a data entry (it is not executed). DEF data is
+* placed after the .DATA entries in source order and its label addresses it.
+* Unlabeled DEFs and text DEFs take space too.
+.DATA
+FIRST   d1
+.CODE
+        LI      R0, d5
+NUM     DEF     d258
+        LMU     R1, NUM, d8
+        DEF     d-1
+        LMU     R2, NUM + d8, d8
+MSG     DEF     t'def text'
+        WRTE    MSG
+        LA      R3, MSG
+        LMU     R4, MSG, d1
+LAST    DEF     xABCD
+        LMU     R5, LAST, d2
+        LMU     R6, FIRST, d8
+        EXIT

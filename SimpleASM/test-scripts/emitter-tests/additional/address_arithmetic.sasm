@@ -1,0 +1,31 @@
+* Addresses held in registers can be adjusted with ADD, ADDI, SUBI and SUB and
+* still be used as bases; the distance between two addresses is a plain number.
+.DATA
+TABLE   d10
+T1      d20
+T2      d30
+T3      d40
+.CODE
+        LA      R1, TABLE
+        LI      R2, d16
+        ADD     R1, R2
+        LMU     R3, [R1], d8
+        ADDI    R1, d8
+        LMU     R4, [R1], d8
+        SUBI    R1, d24
+        LMU     R5, [R1], d8
+        LA      R6, T3
+        LA      R7, TABLE
+        SUB     R6, R7
+        LI      R8, d8
+        LA      R9, T3
+        SUB     R9, R8
+        LMU     R10, [R9], d8
+        LI      R11, d24
+        LA      R12, TABLE
+        ADD     R11, R12
+        LMU     R13, [R11], d8
+        LR      R14, R11
+        LMU     R15, [R14 - d8], d8
+        LI      R0, d0
+        EXIT

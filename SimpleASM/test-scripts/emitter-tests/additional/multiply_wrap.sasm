@@ -1,0 +1,28 @@
+* SPEC: MUL/MULS keep the low 64 bits of the product; signed and unsigned
+* multiplication agree on those bits.
+.CODE
+        LI      R1, x100000000
+        LR      R2, R1
+        MUL     R1, R2
+        LI      R3, d-3
+        LI      R4, d-5
+        MULS    R3, R4
+        LI      R5, d-3
+        LI      R6, d5
+        MULS    R5, R6
+        LI      R7, d-3
+        LI      R8, d5
+        MUL     R7, R8
+        LI      R9, d-9223372036854775807
+        LI      R10, d3
+        MUL     R9, R10
+        LI      R11, x7FFFFFFFFFFFFFFF
+        LI      R12, d2
+        MULS    R11, R12
+        LI      R13, d123456789
+        LI      R14, d0
+        MUL     R13, R14
+        LI      R15, d-1
+        MULS    R15, R15
+        LI      R0, d1
+        EXIT
