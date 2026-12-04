@@ -1,0 +1,5 @@
+# Compiler binary built from SimpleASM/compiler.cpp
+SimpleASM/compile
+
+# Python bytecode caches
+__pycache__/
