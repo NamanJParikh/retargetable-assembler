@@ -1,0 +1,99 @@
+* Insertion sort of a signed 64-bit array, then binary searches over it.
+* Exercises register-relative addressing with positive and negative
+* displacements, signed comparisons, nested loops, and in-place stores.
+* Exit status: keys found (3) + 10 if a final pass verifies the order.
+.DATA
+A0  d17
+A1  d-4
+A2  d9223372036854775807
+A3  d0
+A4  d-9223372036854775808
+A5  d42
+A6  d-4
+A7  d1000000007
+A8  d-1
+A9  d3
+A10 d42
+A11 d-77
+K0  d42
+K1  d-77
+K2  d5
+K3  d9223372036854775807
+FOUND d0
+.CODE
+* R1 = base of array, R2 = element count, R3 = i (byte offset of element i)
+         LA R1, A0
+         LI R2, d12
+         LI R3, d8
+         LR R15, R2
+         LSH R15, d3
+* Outer loop: for i in 1..n-1
+OUTER    CMP R3, R15
+         BRC SORTED, 00
+         LR R4, R1
+         ADD R4, R3
+         LMS R5, [R4], d8
+* Inner loop: shift larger elements one slot right
+INNER    CMP R4, R1
+         BRC PLACE, 00
+         LMU R6, [R4 - d8], d8
+         CMPS R6, R5
+         BRC PLACE, 01
+         BRC PLACE, 00
+         ST R6, [R4], d8
+         SUBI R4, d8
+         BRU INNER
+PLACE    ST R5, [R4], d8
+         ADDI R3, d8
+         BRU OUTER
+* Binary search each key. R7 = key pointer, R8 = keys remaining, R0 = hits
+SORTED   LI R0, d0
+         LA R7, K0
+         LI R8, d4
+NEXTKEY  LI R9, d0
+         CMP R8, R9
+         BRC VERIFY, 00
+         LMU R10, [R7], d8
+* R11 = lo index, R12 = hi index (exclusive)
+         LI R11, d0
+         LR R12, R2
+SEARCH   CMP R11, R12
+         BRC MISS, 00
+         LR R13, R11
+         ADD R13, R12
+         RSH R13, d1
+         LR R14, R13
+         LSH R14, d3
+         ADD R14, R1
+         LMU R14, [R14], d8
+         CMPS R14, R10
+         BRC HIT, 00
+         BRC GOHIGH, 01
+         LR R12, R13
+         BRU SEARCH
+GOHIGH   LR R11, R13
+         ADDI R11, d1
+         BRU SEARCH
+HIT      ADDI R0, d1
+MISS     ADDI R7, d8
+         SUBI R8, d1
+         BRU NEXTKEY
+* Verify ascending order using CMPS between neighbours.
+VERIFY   LA R4, A1
+         LA R5, K0
+CHECK    CMP R4, R5
+         BRC GOOD, 00
+         LMU R6, [R4 - d8], d8
+         LMU R9, [R4], d8
+         CMPS R6, R9
+         BRC BAD, 10
+         ADDI R4, d8
+         BRU CHECK
+GOOD     ADDI R0, d10
+BAD      ST R0, FOUND, d8
+* Clear address-valued registers so final state is layout independent.
+         LI R1, d0
+         LI R4, d0
+         LI R5, d0
+         LI R7, d0
+         EXIT

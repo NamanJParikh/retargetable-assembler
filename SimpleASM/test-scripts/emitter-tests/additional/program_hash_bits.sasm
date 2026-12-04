@@ -1,0 +1,90 @@
+* 64-bit FNV-1a hash of a UTF-8 text entry (wrapping MUL, XOR, one-byte
+* LMU), a bit-reversal of the hash using shifts and masks, a population count,
+* and a signed sum of the same bytes read through LMS with 1, 2, and 4 byte
+* widths. Large constants are assembled from 32-bit halves with LSH and OR.
+* Exit status: population count of the hash.
+.DATA
+TEXT   t'Retargetable assembly: ñ → ✓!'
+HASH   d0
+REV    d0
+SUM1   d0
+SUM2   d0
+SUM4   d0
+.CODE
+* Offset basis 0xcbf29ce484222325, prime 0x00000100000001b3.
+         LI R1, xcbf29ce4
+         LSH R1, d32
+         LI R2, x84222325
+         OR R1, R2
+         LI R2, x100000001b3
+         LA R3, TEXT
+         LI R4, d0
+HLOOP    LMU R5, [R3], d1
+         CMP R5, R4
+         BRC HDONE, 00
+         XOR R1, R5
+         MUL R1, R2
+         ADDI R3, d1
+         BRU HLOOP
+HDONE    ST R1, HASH, d8
+* Bit reversal: R6 = result, R7 = working copy, R8 = counter.
+         LI R6, d0
+         LR R7, R1
+         LI R8, d64
+         LI R9, d1
+RLOOP    LSH R6, d1
+         LR R10, R7
+         AND R10, R9
+         OR R6, R10
+         RSH R7, d1
+         SUBI R8, d1
+         CMP R8, R4
+         BRC RLOOP, 10
+         ST R6, REV, d8
+* Population count with the x & (x - 1) trick.
+         LI R0, d0
+         LR R7, R1
+PLOOP    CMP R7, R4
+         BRC PDONE, 00
+         LR R10, R7
+         SUBI R10, d1
+         AND R7, R10
+         ADDI R0, d1
+         BRU PLOOP
+* Signed sums over the text bytes (length known: 34 bytes before NUL).
+* Width 1: every byte. Widths 2 and 4: chunks covering the first 32 bytes.
+PDONE    LA R3, TEXT
+         LI R11, d0
+         LI R12, d0
+         LI R13, d0
+         LI R14, d0
+SLOOP    LR R15, R3
+         ADD R15, R14
+         LMS R10, [R15], d1
+         ADD R11, R10
+         LMS R10, [R15 + d1], d1
+         ADD R11, R10
+         LMS R10, [R15 + d2], d1
+         ADD R11, R10
+         LMS R10, [R15 + d3], d1
+         ADD R11, R10
+         LMS R10, [R15], d2
+         ADD R12, R10
+         LMS R10, [R15 + d2], d2
+         ADD R12, R10
+         LMS R10, [R15], d4
+         ADD R13, R10
+         ADDI R14, d4
+         LI R10, d32
+         CMP R14, R10
+         BRC SLOOP, 01
+         LMS R10, [R3 + d32], d1
+         ADD R11, R10
+         LMS R10, [R3 + d33], d1
+         ADD R11, R10
+         ST R11, SUM1, d8
+         ST R12, SUM2, d8
+         ST R13, SUM4, d8
+         LI R3, d0
+         LI R15, d0
+         EXIT

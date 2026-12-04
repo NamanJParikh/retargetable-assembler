@@ -1,0 +1,104 @@
+* Signed and unsigned arithmetic in loops: Collatz trajectory lengths for
+* 1..30 (tracking the longest), Newton's integer square root of a 63-bit
+* value, and a table of signed quotients/remainders where DIVS truncates
+* toward zero while RSHS rounds toward negative infinity.
+* Exit status: longest Collatz trajectory below 31 (111 steps, for 27).
+.DATA
+NUMS   d-7
+N1     d7
+N2     d-9223372036854775807
+N3     d-1
+QUOT   d0
+REM    d0
+SHR    d0
+ROOT   d0
+BEST   d0
+.CODE
+* Collatz: R1 = start, R2 = current, R3 = steps, R0 = best, R4 = best start.
+         LI R0, d0
+         LI R1, d1
+CSTART   LR R2, R1
+         LI R3, d0
+CSTEP    LI R5, d1
+         CMP R2, R5
+         BRC CEND, 00
+         LR R6, R2
+         AND R6, R5
+         CMP R6, R5
+         BRC CODD, 00
+         RSH R2, d1
+         ADDI R3, d1
+         BRU CSTEP
+CODD     LR R6, R2
+         LSH R6, d1
+         ADD R2, R6
+         ADDI R2, d1
+         ADDI R3, d1
+         BRU CSTEP
+CEND     CMP R3, R0
+         BRC CNEXT, 01
+         BRC CNEXT, 00
+         LR R0, R3
+         LR R4, R1
+CNEXT    ADDI R1, d1
+         LI R5, d30
+         CMP R1, R5
+         BRC CSTART, 01
+         BRC CSTART, 00
+         ST R4, BEST, d8
+* Newton isqrt of R7 = 2^62 + 12345: x = n, y = (x + n/x)/2 until y >= x.
+         LI R7, d1
+         LSH R7, d62
+         ADDI R7, d12345
+         LR R8, R7
+NEWTON   LR R9, R7
+         DIV R9, R8
+         ADD R9, R8
+         RSH R9, d1
+         CMP R9, R8
+         BRC NDONE, 10
+         BRC NDONE, 00
+         LR R8, R9
+         BRU NEWTON
+NDONE    ST R8, ROOT, d8
+* Signed table: for each value v, accumulate v DIVS 4 into R10, the
+* remainder v - (v DIVS 4) * 4 into R11, and v RSHS 2 into R12.
+* R6 counts values whose MULS -3 then DIVS -3 round trip returns v; the
+* product of -(2^63 - 1) and -3 wraps, so only 3 of the 4 survive.
+         LA R13, NUMS
+         LI R10, d0
+         LI R11, d0
+         LI R12, d0
+         LI R15, d4
+         LI R1, d0
+         LI R2, d0
+         SUBI R2, d3
+         LI R6, d0
+SLOOP    LMS R5, [R13], d8
+         LR R3, R5
+         DIVS R3, R15
+         ADD R10, R3
+         MULS R3, R15
+         LR R9, R5
+         SUB R9, R3
+         ADD R11, R9
+         LR R3, R5
+         RSHS R3, d2
+         ADD R12, R3
+         LR R14, R5
+         MULS R14, R2
+         DIVS R14, R2
+         CMPS R14, R5
+         BRC SBAD, 10
+         BRC SBAD, 01
+         ADDI R6, d1
+SBAD     ADDI R13, d8
+         ADDI R1, d1
+         LI R3, d4
+         CMP R1, R3
+         BRC SLOOP, 01
+         ST R10, QUOT, d8
+         ST R11, REM, d8
+         ST R12, SHR, d8
+         LI R13, d0
+         EXIT
