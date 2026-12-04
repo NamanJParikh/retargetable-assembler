@@ -19,8 +19,7 @@ instructions, executable formats, and testing techniques.
 - Conservative compile-time rejection of statically provable out-of-bounds
   memory/text accesses and division by a known zero divisor.
 
-The supported emitters are `python`, `x86`, and `arm`. IBM Z is listed as a
-future target but is not implemented yet.
+The supported emitters are `python`, `x86`, and `arm`.
 
 ## Build
 
@@ -129,10 +128,14 @@ slots are excluded from guest storage snapshots.
 
 The Python emitter implements the same 64-bit register and memory model in
 generated, inspectable Python code. The emitter test suite runs shared
-SimpleASM fixtures through Python, x86, and ARM, comparing output, exit status,
-registers, condition state, and storage. This provides a portable reference
-for validating native backends, including register spilling and memory
-behavior.
+SimpleASM fixtures through Python, x86, and ARM. For every native run it
+compares standard output, standard error, and exit status, and it also reads
+the executable's final-state snapshot (`--x86-state-fd` / `--arm-state-fd`) to
+compare all sixteen registers, the condition register, and declared storage
+against the Python emulator and the fixture's expected JSON. Register values
+that point into the native data segment are compared as byte offsets, since
+Python addresses storage from zero. This provides a portable reference for
+validating native backends, including register spilling and memory behavior.
 
 ## Tests
 
@@ -145,7 +148,36 @@ python3 SimpleASM/test-scripts/test_emitters.py
 
 The emitter suite uses Docker to run the native Linux executables (`linux/amd64`
 for x86 and `linux/arm64` for ARM); Docker is not required for the parser
-suite. More details about fixtures, snapshots, and test behavior are in
+suite. If Docker is missing, or cannot start containers for one platform, the
+affected native runtime tests are skipped and listed at the end of the run
+rather than failing, so check that summary before treating a run as complete.
+
+### Running the ARM tests
+
+The ARM runtime tests always run the generated executable in a `linux/arm64`
+Docker container, so the host needs Docker that can start arm64 containers:
+
+- **arm64 hosts (Apple Silicon Macs, AArch64 Linux):** arm64 containers run
+  natively. Install Docker Desktop on macOS, or Docker Engine on Linux, make
+  sure the daemon is running, then run the suite as above. On the same host,
+  x86 tests run through Docker's amd64 emulation (Rosetta or QEMU), which is
+  slower but works.
+- **x86-64 Linux hosts:** register QEMU user-mode emulation for arm64 first,
+  for example with `docker run --privileged --rm tonistiigi/binfmt --install arm64`
+  (or your distribution's `qemu-user-static` and `binfmt-support` packages).
+  Docker Desktop on Intel Macs and Windows already includes this.
+
+Check that arm64 containers work before running the suite:
+
+```sh
+docker run --rm --platform linux/arm64 ubuntu:24.04 uname -m   # prints aarch64
+```
+
+On an AArch64 Linux host you can also run a generated ARM executable directly,
+without Docker, for example `./hello-arm.out`, but the test suite itself still
+uses Docker.
+
+More details about fixtures, snapshots, and test behavior are in
 [`SimpleASM/test-scripts/README.md`](SimpleASM/test-scripts/README.md).
 
 ## Repository note
@@ -298,4 +330,4 @@ SPEC, but with interruption and correction, they get there in the end.
 It is encouraging to see that asking AI to review the code and list issues it finds
 produces a lot of the same issues I found in code review and was concerned about 
 when testing, such as dead code and insufficient error parsing around `stoi` and
-`stoll`. 
+`stoll`.
