@@ -255,3 +255,11 @@ binary layout as the x86 snapshot and is emitted both for an explicit `EXIT`
 and when execution falls off the end of `.CODE`. It contains guest registers,
 `Rc`, and the declared program storage, but not ARM spill slots or internal
 condition storage. Without the option, generated behavior is unchanged.
+
+### IBM Z Emitter
+
+IBM Z is a planned target that is not implemented. The compiler accepts
+`--emit ibmz` (or `IBMZ`) and selects an `IBMZEmitter`, but that emitter only
+raises `IBM Z emitter is not implemented`; the compiler reports the error and
+exits with status 1 without writing an output file. The target is not listed
+in `--help`, and no tests cover it.
