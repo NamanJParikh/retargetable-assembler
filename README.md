@@ -19,10 +19,7 @@ instructions, executable formats, and testing techniques.
 - Conservative compile-time rejection of statically provable out-of-bounds
   memory/text accesses and division by a known zero divisor.
 
-The supported emitters are `python`, `x86`, and `arm`. IBM Z is a stub: the
-compiler accepts `--emit ibmz`, but the emitter only reports
-`IBM Z emitter is not implemented` and exits with status 1 without writing any
-output.
+The supported emitters are `python`, `x86`, and `arm`.
 
 ## Build
 
