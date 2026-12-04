@@ -18,7 +18,11 @@ fixture can never silently depend on unspecified behavior:
   remain portable between the Python emulator (offsets) and the native
   emitters (absolute virtual addresses).
 
-Registers and Rc start at zero (all emitters zero-initialize them).
+* reading a register, or Rc, before the program has written it (the SPEC
+  does not define initial values, even though the emitters zero registers);
+* the exit status when R0 was never written.
+
+Values the program never defines are left out of the expected results.
 
 Run it directly to print the expected-results JSON for a program:
 
@@ -208,8 +212,8 @@ class Value:
 class Machine:
     def __init__(self, source, step_limit=1_000_000):
         self.storage, self.data_labels, self.code, self.code_labels = parse_program(source)
-        self.registers = [Value(0) for _ in range(16)]
-        self.rc = 0
+        self.registers = [None] * 16
+        self.rc = None
         self.stdout = bytearray()
         self.step_limit = step_limit
 
@@ -225,8 +229,14 @@ class Machine:
             raise SpecError(f"numeric immediate required: {token}")
         return value
 
-    def plain(self, index, opcode):
+    def read(self, index, opcode):
         value = self.registers[index]
+        if value is None:
+            raise UndefinedBehavior(f"{opcode} reads R{index} before it is written")
+        return value
+
+    def plain(self, index, opcode):
+        value = self.read(index, opcode)
         if value.is_address:
             raise UndefinedBehavior(
                 f"{opcode} uses a storage address as a number; the result depends on "
@@ -240,7 +250,7 @@ class Machine:
             if address[1] not in self.data_labels:
                 raise SpecError(f"unknown data label: {address[1]}")
             return self.data_labels[address[1]] + address[2]
-        base = self.registers[address[1]]
+        base = self.read(address[1], "address")
         if not base.is_address:
             raise UndefinedBehavior(
                 "address base register does not hold a storage address"
@@ -282,7 +292,7 @@ class Machine:
             regs[reg(x)] = Value(self.number(imm))
         elif op == "LR":
             x, y = self.operands(operands, 2, op)
-            source = regs[reg(y)]
+            source = self.read(reg(y), op)
             regs[reg(x)] = Value(source.bits, source.is_address)
         elif op == "LA":
             x, address = self.operands(operands, 2, op)
@@ -300,7 +310,7 @@ class Machine:
             x, address, width = self.operands(operands, 3, op)
             size = self.width(width)
             index = reg(x)
-            if regs[index].is_address:
+            if self.read(index, op).is_address:
                 raise UndefinedBehavior("storing an address writes a placement-dependent value")
             offset = self.resolve_address(address)
             self.check_range(offset, size)
@@ -331,7 +341,7 @@ class Machine:
             regs[reg(x)] = Value(result)
         elif op in ("ADD", "SUB"):
             x, y = self.operands(operands, 2, op)
-            left, right = regs[reg(x)], regs[reg(y)]
+            left, right = self.read(reg(x), op), self.read(reg(y), op)
             if op == "ADD":
                 if left.is_address and right.is_address:
                     raise UndefinedBehavior("adding two addresses")
@@ -346,7 +356,7 @@ class Machine:
         elif op in ("ADDI", "SUBI"):
             x, imm = self.operands(operands, 2, op)
             value = self.number(imm)
-            current = regs[reg(x)]
+            current = self.read(reg(x), op)
             bits = current.bits + value if op == "ADDI" else current.bits - value
             regs[reg(x)] = Value(bits, current.is_address)
         elif op in ("LSH", "RSH", "RSHS"):
@@ -364,7 +374,7 @@ class Machine:
             regs[reg(x)] = Value(result)
         elif op in ("CMP", "CMPS"):
             x, y = self.operands(operands, 2, op)
-            left, right = regs[reg(x)], regs[reg(y)]
+            left, right = self.read(reg(x), op), self.read(reg(y), op)
             if left.is_address != right.is_address:
                 raise UndefinedBehavior("comparing an address with a number")
             a, b = left.bits, right.bits
@@ -388,6 +398,8 @@ class Machine:
                 code = self.number(condition)
                 if code > 3:
                     raise SpecError(f"condition code out of range: {condition}")
+            if self.rc is None:
+                raise UndefinedBehavior("BRC tests Rc before any comparison sets it")
             if self.rc == code:
                 next_pc = self.code_labels[label]
         elif op == "WRTE":
@@ -407,21 +419,24 @@ class Machine:
 
     # Results -------------------------------------------------------------
     def expected_results(self):
+        """Return the expected-results dict; undefined values are left out."""
         registers = {}
         for index, value in enumerate(self.registers):
+            if value is None:
+                continue
             if value.is_address:
                 registers[f"R{index}"] = f"data+{to_signed(value.bits)}"
             else:
                 registers[f"R{index}"] = value.bits
-        return {
-            "exit_status": self.registers[0].bits & 0xFF if not self.registers[0].is_address
-            else None,
-            "stdout": self.stdout.decode("utf-8"),
-            "stderr": "",
-            "registers": registers,
-            "rc": self.rc,
-            "storage_hex": self.storage.hex(),
-        }
+        results = {"stdout": self.stdout.decode("utf-8"), "stderr": ""}
+        r0 = self.registers[0]
+        if r0 is not None and not r0.is_address:
+            results["exit_status"] = r0.bits & 0xFF
+        results["registers"] = registers
+        if self.rc is not None:
+            results["rc"] = self.rc
+        results["storage_hex"] = self.storage.hex()
+        return results
 
 
 def run_source(source, step_limit=1_000_000):

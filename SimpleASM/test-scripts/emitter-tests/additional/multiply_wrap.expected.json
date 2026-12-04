@@ -1,7 +1,7 @@
 {
-  "exit_status": 1,
   "stdout": "",
   "stderr": "",
+  "exit_status": 1,
   "registers": {
     "R0": 1,
     "R1": 0,
@@ -20,6 +20,5 @@
     "R14": 0,
     "R15": 1
   },
-  "rc": 0,
   "storage_hex": ""
 }

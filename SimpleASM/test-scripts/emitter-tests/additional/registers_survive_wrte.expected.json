@@ -1,7 +1,7 @@
 {
-  "exit_status": 100,
   "stdout": "...",
   "stderr": "",
+  "exit_status": 100,
   "registers": {
     "R0": 100,
     "R1": 101,

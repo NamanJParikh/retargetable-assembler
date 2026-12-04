@@ -31,21 +31,24 @@ holding the final state the SPEC requires: exit status, standard output and
 error, registers R0-R15, `Rc`, and the complete program storage. A register
 that holds a data address is written as `"data+N"` (byte N of storage); the
 Python emulator must hold N and the native targets the writable segment's
-virtual address plus N. Every emitter is checked against the expectations
+virtual address plus N. The SPEC leaves initial register values undefined, so
+a register, `rc`, or `exit_status` that the program never sets is left out of
+the file and not checked, even though the emitters happen to zero registers.
+Every emitter is checked against the expectations
 directly, not only against another emitter, so a bug shared by two emitters
 still fails.
 
 The expectations are themselves verified by `spec_reference.py`, a small
 SimpleASM interpreter written from `SimpleASM/SPEC.md` that shares no code with
 the compiler. It refuses programs whose result the SPEC leaves undefined
-(runtime out-of-bounds accesses, runtime division by zero, or arithmetic on
-data addresses), so no fixture can depend on unspecified behavior. To write the
+(reading a register before writing it, runtime out-of-bounds accesses,
+runtime division by zero, or arithmetic on data addresses), so no fixture can depend on unspecified behavior. To write the
 expected results for a new fixture, run
 `python3 SimpleASM/test-scripts/spec_reference.py path/to/fixture.sasm` and
-review the output before saving it as `fixture.expected.json`. Fixtures in
-`shared/` also keep a hand-written `.expected.py` reference script.
+review the output before saving it as `fixture.expected.json`.
 
-The suite also generates random, always-terminating programs (biased towards
+The suite also generates random, always-terminating programs that write
+every register first (biased towards
 the spilled registers R9-R15) and compares every emitter with
 `spec_reference.py`. Set `SIMPLEASM_FUZZ_SEED` and `SIMPLEASM_FUZZ_COUNT` to
 change the seed (default 1) and number of programs (default 150); a failure

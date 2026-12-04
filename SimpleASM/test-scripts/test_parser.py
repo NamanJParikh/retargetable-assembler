@@ -113,6 +113,13 @@ INVALID_SOURCES = {
         ".CODE\nLI R0, d-9223372036854775809\n",
         "Numeric immediate is out of range:",
     ),
+    "hex_above_64_bits": (".CODE\nLI R0, x10000000000000000\n", "Numeric immediate is out of range:"),
+    "binary_above_64_bits": (
+        ".CODE\nLI R0, b1" + "0" * 64 + "\n",
+        "Numeric immediate is out of range:",
+    ),
+    "c_style_hex_prefix": (".CODE\nLI R0, x0x1F\n", "Invalid numeric immediate:"),
+    "space_inside_number": (".CODE\nLI R0, d1 2\n", "Invalid numeric immediate:"),
     "invalid_hex_digit": (".CODE\nLI R0, xG\n", "Invalid numeric immediate:"),
     "invalid_binary_digit": (".CODE\nLI R0, b2\n", "Invalid numeric immediate:"),
     "malformed_address": (".CODE\nLA R0, [R1 + d4\n", "Malformed address:"),

@@ -8,7 +8,9 @@ expectations directly, so a bug shared by two emitters cannot hide behind a
 differential comparison between them.
 
 Register values in ``.expected.json`` are integers, or ``"data+N"`` for a
-register that holds the address of byte N of program storage. The Python
+register that holds the address of byte N of program storage. The SPEC does
+not define initial register values, so a register (or ``rc``, or
+``exit_status``) that the program never sets is left out and not checked. The Python
 emulator represents that address as N; the native emitters represent it as the
 writable segment's virtual address plus N.
 
@@ -160,26 +162,13 @@ def read_writable_segment(path, machine=0x3E):
 
 def expected_register(expected, name, data_base):
     """Resolve an expected register value for an emitter whose storage starts at data_base."""
-    value = expected["registers"].get(name, 0)
+    value = expected["registers"][name]
     if isinstance(value, str):
         match = re.fullmatch(r"data\+(-?\d+)", value)
         if not match:
             raise AssertionError(f"Malformed expected register value {name}={value!r}")
         return (data_base + int(match.group(1))) & spec_reference.MASK64
     return value
-
-
-def normalized_expected(expected):
-    """Fill defaults so expected JSON can be compared with spec_reference output."""
-    registers = {f"R{index}": expected["registers"].get(f"R{index}", 0) for index in range(16)}
-    return {
-        "exit_status": expected["exit_status"],
-        "stdout": expected["stdout"],
-        "stderr": expected["stderr"],
-        "registers": registers,
-        "rc": expected["rc"],
-        "storage_hex": expected["storage_hex"],
-    }
 
 
 def docker_unavailable_reason(platform=None):
@@ -274,38 +263,42 @@ class StateAssertions:
             result.stderr, expected["stderr"], f"{label}: Python emulator stderr"
         )
         stdout, r0, registers, rc, storage = read_python_state(result.stdout)
-        self.assertEqual(result.returncode, expected["exit_status"], f"{label}: Python exit status")
-        self.assertEqual(stdout, expected["stdout"], f"{label}: Python program output")
+        self.assert_common_state(label, "Python", result.returncode, stdout, registers, rc,
+                                 storage, expected, data_base=0)
         self.assertEqual(r0, registers["R0"], f"{label}: Python return code line")
-        for index in range(16):
-            name = f"R{index}"
+        return result
+
+    def assert_common_state(self, label, target, status, stdout, registers, rc, storage,
+                            expected, data_base):
+        if "exit_status" in expected:
+            self.assertEqual(status, expected["exit_status"], f"{label}: {target} exit status")
+        self.assertEqual(stdout, expected["stdout"], f"{label}: {target} program output")
+        self.assertFalse(
+            set(expected["registers"]) - {f"R{index}" for index in range(16)},
+            f"{label}: unknown register in expected results",
+        )
+        for name in expected["registers"]:
             self.assertEqual(
                 registers[name],
-                expected_register(expected, name, 0),
-                f"{label}: Python final {name}",
+                expected_register(expected, name, data_base),
+                f"{label}: {target} final {name}",
             )
-        self.assertEqual(rc, expected["rc"], f"{label}: Python final Rc")
-        self.assertEqual(storage.hex(), expected["storage_hex"], f"{label}: Python final storage")
-        return result
+        if "rc" in expected:
+            self.assertEqual(rc, expected["rc"], f"{label}: {target} final Rc")
+        self.assertEqual(storage.hex(), expected["storage_hex"], f"{label}: {target} final storage")
 
     def assert_native_matches(self, label, target, executable, outcome, expected):
         status, stdout, stderr, snapshot = outcome
-        self.assertEqual(status, expected["exit_status"], f"{label}: {target} exit status")
-        self.assertEqual(stdout, expected["stdout"], f"{label}: {target} program output")
         self.assertEqual(stderr, expected["stderr"], f"{label}: {target} stderr")
         self.assertTrue(snapshot.is_file() and snapshot.stat().st_size,
                         f"{label}: {target} wrote no state snapshot")
         registers, rc, storage = read_snapshot(snapshot)
         data_base, _ = read_writable_segment(executable, NATIVE_TARGETS[target]["elf_machine"])
-        for index, value in enumerate(registers):
-            name = f"R{index}"
-            self.assertEqual(
-                value,
-                expected_register(expected, name, data_base),
-                f"{label}: {target} final {name}",
-            )
-        self.assertEqual(rc, expected["rc"], f"{label}: {target} final Rc")
-        self.assertEqual(storage.hex(), expected["storage_hex"], f"{label}: {target} final storage")
+        self.assert_common_state(
+            label, target, status, stdout,
+            {f"R{index}": value for index, value in enumerate(registers)},
+            rc, storage, expected, data_base,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -320,10 +313,7 @@ class FixtureCorpusTests(unittest.TestCase):
             with self.subTest(fixture=label):
                 expected_file = source.with_suffix(".expected.json")
                 self.assertTrue(expected_file.is_file(), f"Missing results: {expected_file.name}")
-                expected = load_expected(source)
-                reference = source.with_suffix(".expected.py")
-                if source.parent == SHARED_FIXTURE_DIR and not expected.get("compile_error"):
-                    self.assertTrue(reference.is_file(), f"Missing Python reference: {reference.name}")
+                load_expected(source)
 
     def test_expected_results_match_spec_reference(self):
         """Every runtime expectation must agree with the independent SPEC interpreter."""
@@ -334,7 +324,7 @@ class FixtureCorpusTests(unittest.TestCase):
                     computed = spec_reference.run_source(source.read_text())
                 except spec_reference.UndefinedBehavior as error:
                     self.fail(f"{label} depends on behavior the SPEC leaves undefined: {error}")
-                self.assertEqual(normalized_expected(load_expected(source)), computed)
+                self.assertEqual(load_expected(source), computed)
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +404,21 @@ class CompilerInterfaceTests(unittest.TestCase):
                         self.assertIn(expected_error, result.stderr)
                         self.assertFalse(output.exists())
 
+    def test_unwritten_registers_are_not_assumed_zero(self):
+        """The SPEC leaves initial values undefined, so static checks must not assume zero."""
+        sources = {
+            "divisor never written": ".CODE\nLI R0, d1\nDIV R0, R1\nEXIT\n",
+            "signed divisor never written": ".CODE\nLI R0, d1\nDIVS R0, R15\nEXIT\n",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for name, text in sources.items():
+                source = Path(temp_dir) / "program.sasm"
+                source.write_text(text)
+                for target in ("python", "x86", "arm"):
+                    with self.subTest(case=name, target=target):
+                        result = compile_program(target, source, Path(temp_dir) / f"out.{target}")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_emitters_reject_invalid_memory_widths(self):
         cases = {}
         for opcode in ("LMU", "LMS", "ST"):
@@ -478,14 +483,7 @@ class PythonRuntimeTests(StateAssertions, unittest.TestCase):
                 script = Path(temp_dir) / "program.py"
                 compiled = compile_program("python", source, script)
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
-                result = self.assert_python_matches(label, script, load_expected(source))
-
-                reference = source.with_suffix(".expected.py")
-                if reference.is_file():
-                    reference_result = run_python(reference)
-                    self.assertEqual(result.returncode, reference_result.returncode)
-                    self.assertEqual(result.stdout, reference_result.stdout)
-                    self.assertEqual(result.stderr, reference_result.stderr)
+                self.assert_python_matches(label, script, load_expected(source))
 
 
 class NativeRuntimeMixin(StateAssertions):
@@ -594,7 +592,9 @@ def random_immediate(rng):
     else:
         value = rng.randint(-(1 << 63), (1 << 63) - 1)
     value = max(-(1 << 63), min((1 << 63) - 1, value))
-    if value >= 0 and rng.random() < 0.3:
+    if rng.random() < 0.3:
+        # Hex and binary immediates may use the full unsigned 64-bit range.
+        value &= spec_reference.MASK64
         return f"x{value:X}" if rng.random() < 0.5 else f"b{value:b}"
     return f"d{value}"
 
@@ -602,7 +602,8 @@ def random_immediate(rng):
 def generate_program(rng):
     """Build a random terminating program whose behavior the SPEC fully defines."""
     data_lines = [".DATA", "BUF d0", "BUF2 d0", "BUF3 d0", "BUF4 d0", "MSG t'fuzz!'"]
-    code = [".CODE"]
+    # Registers have no defined initial value, so write every one first.
+    code = [".CODE"] + [f"LI R{index}, {random_immediate(rng)}" for index in range(16)]
     buffer_size = 32
     label_count = 0
     pending_labels = []

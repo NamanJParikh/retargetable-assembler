@@ -1,12 +1,9 @@
 * SPEC: CMP compares unsigned, CMPS compares signed; Rc is 00 (equal), 01
 * (less) or 10 (greater). Each result is recorded with a branch so a wrong
 * code is visible in R1-R8. Rc keeps its value across instructions that are
-* not comparisons, and starts at 00.
+* not comparisons.
 .CODE
-        BRC     INIT0, 00
-        LI      R0, d100
-        EXIT
-INIT0   LI      R9, d-1
+        LI      R9, d-1
         LI      R10, d1
         CMP     R9, R10
         BRC     C1, 10

@@ -1,7 +1,10 @@
 * SPEC: immediates use d (decimal), b (binary) and x (hex) prefixes. ADDI and
 * SUBI accept full 64-bit immediates, including values that do not fit in 32
-* bits, negative values, and results that wrap around 2^64.
+* bits, negative values, and results that wrap around 2^64. Values up to
+* 2^64 - 1 are allowed in every base.
 .DATA
+ALLONES xFFFFFFFFFFFFFFFF
+TOPBIT  b1000000000000000000000000000000000000000000000000000000000000000
 HEXVAL  xDEADBEEF
 BINVAL  b101101
 NEGHEX  d-2
@@ -28,5 +31,11 @@ NEGHEX  d-2
         LI      R12, x7FFFFFFFFFFFFFFF
         LI      R13, d4294967296
         LMU     R15, BINVAL, d8
+        LI      R14, xFFFFFFFFFFFFFFFF
+        ADDI    R14, d2
+        LI      R3, d18446744073709551615
+        SUBI    R3, xFFFFFFFFFFFFFFFE
+        LI      R2, b1111111111111111111111111111111111111111111111111111111111111110
+        LMU     R12, TOPBIT, d8
         LI      R0, d0
         EXIT

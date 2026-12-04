@@ -1,7 +1,7 @@
 {
-  "exit_status": 3,
   "stdout": "okk",
   "stderr": "",
+  "exit_status": 3,
   "registers": {
     "R0": 3,
     "R1": 1007,

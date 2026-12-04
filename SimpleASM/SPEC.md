@@ -20,6 +20,10 @@ All general purpose registers are 64-bit.
 There is an additional 2-bit register called the conditional register, referred
 to as Rc. This is used for comparisons and conditional control flow.
 
+The initial values of R0-R15 and Rc are undefined. A program must write a
+register before reading it, and must run a comparison before testing Rc with
+`BRC`.
+
 ## Program Structure
 
 Each program is made of two sections: ```.DATA``` and ```.CODE```. ```.DATA```
@@ -58,10 +62,16 @@ single apostrophes. Whitespace inside the apostrophes is preserved (for example,
 Immediate values are values defined directly in an instruction. They must follow
 the same formatting conventions as above. 
 
+Decimal, bit-string and hex values denote 64-bit values. Any value from
+-2^63 to 2^64 - 1 is allowed, in any base; values from 2^63 upward are stored
+as their two's-complement bit pattern, so `xFFFFFFFFFFFFFFFF` and `d-1` are the
+same value. Values outside that range are an error.
+
 ## Addressing
 
-Addresses can of course be explicitly specified. However, they can also use 
-displacement with a register. Syntax for displacement is [Rx + I] or [Rx - I], 
+Addresses cannot be specified explicitly as numbers: an address is always
+formed from a label or from a register. A numeric address operand such as
+`LMU R0, d8, d1` is an error. Addresses can use displacement with a register. Syntax for displacement is [Rx + I] or [Rx - I], 
 where Rx is a register and I is an immediate value. The address is then the 
 address contained in Rx adjusted by the value I as specified. Simply addressing
 [Rx] takes the address to be the contents of Rx. Additionally, each line of code 
@@ -79,7 +89,12 @@ stop execution.
 During code generation, statically provable out-of-bounds memory/text
 accesses and division by a known zero divisor are rejected. This avoids
 emitting programs whose behavior would otherwise depend on native x86 faults;
-checks are conservative and do not replace runtime bounds checking.
+checks are conservative and do not replace runtime bounds checking. Values are
+tracked only within straight-line code (labels and branches forget them) and
+registers start unknown: a divisor is known after `LI`, and an address base is
+known after `LA` of a data label. A program that is not rejected can still
+divide by zero or access memory out of bounds at runtime; the result of doing
+so is undefined.
 
 ## Comments
 
@@ -138,7 +153,9 @@ Data entries are parsed into typed immediate values. Code lines are parsed into
 instructions with an optional label and operands represented as registers,
 immediates, addresses, or strings (used for values such as condition codes).
 Invalid opcodes, malformed data entries, and invalid immediate or register
-formats produce parser errors. Labels must begin with an uppercase letter and
+formats produce parser errors. Numeric immediates are parsed as 64-bit values:
+anything from -2^63 to 2^64 - 1 is accepted and stored as a two's-complement
+`int64_t`, and values outside that range are rejected. Labels must begin with an uppercase letter and
 contain only uppercase letters, digits, or underscores. Non-comment content
 before a section declaration and duplicate labels also produce parser errors.
 The parser validates instruction operand counts and types and resolves data
@@ -163,6 +180,14 @@ Parsing produces a `Program` containing:
   index in `dataSection`; code labels map to their index in `codeSection`.
   `DEF` labels map to their data index. The map does not record which section
   an index belongs to, so the index must be interpreted with the label's use.
+
+### Initial Register State
+
+The language leaves the initial values of R0-R15 and Rc undefined, but every
+emitter starts them at zero. The native emitters keep some guest registers in
+machine registers and spill the rest to zero-filled data, so zeroing the
+machine-register ones as well makes the two kinds of register
+indistinguishable. Programs and tests must not rely on this.
 
 ### Python Emitter
 
