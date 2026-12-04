@@ -1,7 +1,29 @@
-"""Differentially test the Python, x86, and ARM SimpleASM emitters."""
+"""Test the Python, x86, and ARM SimpleASM emitters against the SPEC.
+
+Every runtime fixture has an ``.expected.json`` file describing the final
+state required by SimpleASM/SPEC.md. Those expectations are themselves checked
+against ``spec_reference.py``, an interpreter written from the SPEC that shares
+no code with the compiler. Each emitter's output is then compared with the
+expectations directly, so a bug shared by two emitters cannot hide behind a
+differential comparison between them.
+
+Register values in ``.expected.json`` are integers, or ``"data+N"`` for a
+register that holds the address of byte N of program storage. The Python
+emulator represents that address as N; the native emitters represent it as the
+writable segment's virtual address plus N.
+
+Python runtime tests always run. Native runtime tests need Docker: x86 uses a
+``linux/amd64`` container and ARM a ``linux/arm64`` container. Each native
+target runs all of its programs in a single container to keep the suite fast.
+
+Environment variables:
+  SIMPLEASM_FUZZ_SEED    seed for the random-program tests (default 1)
+  SIMPLEASM_FUZZ_COUNT   number of random programs (default 150)
+"""
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -11,6 +33,7 @@ import tempfile
 import unittest
 
 from show_emitter_state import read_snapshot
+import spec_reference
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -19,41 +42,144 @@ SHARED_FIXTURE_DIR = EMITTER_FIXTURE_DIR / "shared"
 ADDITIONAL_FIXTURE_DIR = EMITTER_FIXTURE_DIR / "additional"
 COMPILER = SCRIPT_DIR.parent / "compile"
 DOCKER_IMAGE = "ubuntu:24.04"
-ARM_DOCKER_PLATFORM = "linux/arm64"
 FIXTURE_SOURCES = sorted(SHARED_FIXTURE_DIR.glob("*.sasm")) + sorted(
     ADDITIONAL_FIXTURE_DIR.glob("*.sasm")
 )
+FUZZ_SEED = int(os.environ.get("SIMPLEASM_FUZZ_SEED", "1"))
+FUZZ_COUNT = int(os.environ.get("SIMPLEASM_FUZZ_COUNT", "150"))
 
+NATIVE_TARGETS = {
+    "x86": {
+        "platform": "linux/amd64",
+        "state_flag": "--x86-state-fd",
+        "elf_machine": 0x3E,
+        "diagnostic_name": "x86",
+    },
+    "arm": {
+        "platform": "linux/arm64",
+        "state_flag": "--arm-state-fd",
+        "elf_machine": 183,
+        "diagnostic_name": "ARM",
+    },
+}
+DIAGNOSTIC_NAMES = {"python": "Python", "x86": "x86", "arm": "ARM"}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def fixture_label(source):
     return source.relative_to(EMITTER_FIXTURE_DIR).as_posix()
 
 
-def compile_program(target, source, output, state_snapshot=False):
+def load_expected(source):
+    return json.loads(source.with_suffix(".expected.json").read_text())
+
+
+def runtime_fixtures():
+    return [source for source in FIXTURE_SOURCES if not load_expected(source).get("compile_error")]
+
+
+def compile_program(target, source, output=None, state_snapshot=False):
     command = [str(COMPILER), "--emit", target]
     if state_snapshot:
-        command.extend(["--x86-state-fd", "3"])
-    command.extend(["-o", str(output), str(source)])
+        command.extend([NATIVE_TARGETS[target]["state_flag"], "3"])
+    if output is not None:
+        command.extend(["-o", str(output)])
+    command.append(str(source))
     return subprocess.run(
-        command,
+        command, capture_output=True, text=True, timeout=15, check=False
+    )
+
+
+def python_env():
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def run_python(script):
+    return subprocess.run(
+        [sys.executable, str(script)],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=20,
         check=False,
+        env=python_env(),
     )
 
 
-def compile_arm_program(source, output, state_snapshot=False):
-    command = [str(COMPILER), "--emit", "arm"]
-    if state_snapshot:
-        command.extend(["--arm-state-fd", "3"])
-    command.extend(["-o", str(output), str(source)])
-    return subprocess.run(
-        command,
-        capture_output=True,
-        timeout=15,
-        check=False,
+def read_python_state(stdout):
+    """Split generated-Python output into (program stdout, R0, registers, Rc, storage)."""
+    marker = "\nReturn code (R0): "
+    program_stdout, separator, state = stdout.rpartition(marker)
+    if not separator:
+        raise AssertionError("Python emitter did not print its final-state report")
+
+    return_code, _, state = state.partition("\n")
+    registers = {
+        f"R{index}": int(value)
+        for index, value in re.findall(r"^  R(\d+): (\d+)$", state, re.MULTILINE)
+    }
+    rc_match = re.search(r"^  Rc: (\d+)$", state, re.MULTILINE)
+    storage_match = re.search(
+        r"^Storage contents \(hex\): ([0-9a-f]*)$", state, re.MULTILINE
     )
+    if len(registers) != 16 or not rc_match or not storage_match:
+        raise AssertionError("Python emitter final-state report is malformed")
+    return (
+        program_stdout,
+        int(return_code),
+        registers,
+        int(rc_match.group(1)),
+        bytes.fromhex(storage_match.group(1)),
+    )
+
+
+def read_writable_segment(path, machine=0x3E):
+    """Return (virtual address, memory size) of an ELF64's writable PT_LOAD."""
+    image = path.read_bytes()
+    if image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
+        raise AssertionError(f"{path.name} is not a little-endian ELF64 executable")
+    if struct.unpack_from("<H", image, 18)[0] != machine:
+        raise AssertionError(f"{path.name} does not target ELF machine {machine:#x}")
+
+    program_header_offset = struct.unpack_from("<Q", image, 32)[0]
+    program_header_size = struct.unpack_from("<H", image, 54)[0]
+    program_header_count = struct.unpack_from("<H", image, 56)[0]
+    for index in range(program_header_count):
+        header_offset = program_header_offset + index * program_header_size
+        kind, flags, _, virtual_address, _, _, memory_size, _ = struct.unpack_from(
+            "<IIQQQQQQ", image, header_offset
+        )
+        if kind == 1 and flags & 2:
+            return virtual_address, memory_size
+    raise AssertionError(f"{path.name} has no writable load segment")
+
+
+def expected_register(expected, name, data_base):
+    """Resolve an expected register value for an emitter whose storage starts at data_base."""
+    value = expected["registers"].get(name, 0)
+    if isinstance(value, str):
+        match = re.fullmatch(r"data\+(-?\d+)", value)
+        if not match:
+            raise AssertionError(f"Malformed expected register value {name}={value!r}")
+        return (data_base + int(match.group(1))) & spec_reference.MASK64
+    return value
+
+
+def normalized_expected(expected):
+    """Fill defaults so expected JSON can be compared with spec_reference output."""
+    registers = {f"R{index}": expected["registers"].get(f"R{index}", 0) for index in range(16)}
+    return {
+        "exit_status": expected["exit_status"],
+        "stdout": expected["stdout"],
+        "stderr": expected["stderr"],
+        "registers": registers,
+        "rc": expected["rc"],
+        "storage_hex": expected["storage_hex"],
+    }
 
 
 def docker_unavailable_reason(platform=None):
@@ -61,11 +187,7 @@ def docker_unavailable_reason(platform=None):
         return "Docker is required to run native executable tests"
     try:
         docker_info = subprocess.run(
-            ["docker", "info"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
+            ["docker", "info"], capture_output=True, text=True, timeout=15, check=False
         )
     except subprocess.TimeoutExpired:
         return "Docker is unavailable: `docker info` timed out after 15 seconds"
@@ -79,15 +201,7 @@ def docker_unavailable_reason(platform=None):
     if platform:
         try:
             platform_check = subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--platform",
-                    platform,
-                    DOCKER_IMAGE,
-                    "true",
-                ],
+                ["docker", "run", "--rm", "--platform", platform, DOCKER_IMAGE, "true"],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -104,522 +218,517 @@ def docker_unavailable_reason(platform=None):
     return None
 
 
-def read_python_state(stdout):
-    marker = "\nReturn code (R0): "
-    program_stdout, separator, state = stdout.partition(marker)
-    if not separator:
-        raise AssertionError("Python emitter did not print its final-state report")
+_DOCKER_REASONS = {}
 
-    return_code, _, state = state.partition("\n")
-    registers = {
-        f"R{index}": int(value)
-        for index, value in re.findall(r"^  R(\d+): (\d+)$", state, re.MULTILINE)
-    }
-    rc_match = re.search(r"^  Rc: (\d+)$", state, re.MULTILINE)
-    storage_match = re.search(
-        r"^Storage contents \(hex\): ([0-9a-f]*)$", state, re.MULTILINE
+
+def cached_docker_reason(platform):
+    if platform not in _DOCKER_REASONS:
+        _DOCKER_REASONS[platform] = docker_unavailable_reason(platform)
+    return _DOCKER_REASONS[platform]
+
+
+BATCH_RUNNER = (
+    "cd /work && for exe in *.exe; do name=${exe%.exe}; "
+    "timeout 20 ./$exe 3>$name.state >$name.stdout 2>$name.stderr; "
+    "echo $? >$name.status; done"
+)
+
+
+def run_native_batch(target, work_dir, names):
+    """Run work_dir/<name>.exe for every name in one container.
+
+    Returns {name: (status, stdout, stderr, snapshot path)}.
+    """
+    platform = NATIVE_TARGETS[target]["platform"]
+    result = subprocess.run(
+        [
+            "docker", "run", "--rm", "--quiet", "--platform", platform,
+            "--volume", f"{work_dir}:/work", DOCKER_IMAGE, "sh", "-c", BATCH_RUNNER,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120 + 20 * len(names),
+        check=False,
     )
-    if not rc_match or not storage_match:
-        raise AssertionError("Python emitter final-state report is malformed")
-    return (
-        program_stdout,
-        int(return_code),
-        registers,
-        int(rc_match.group(1)),
-        bytes.fromhex(storage_match.group(1)),
-    )
-
-
-def read_writable_segment(path):
-    image = path.read_bytes()
-    if image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
-        raise AssertionError("x86 emitter did not produce a little-endian ELF64 executable")
-
-    program_header_offset = struct.unpack_from("<Q", image, 32)[0]
-    program_header_size = struct.unpack_from("<H", image, 54)[0]
-    program_header_count = struct.unpack_from("<H", image, 56)[0]
-    for index in range(program_header_count):
-        header_offset = program_header_offset + index * program_header_size
-        kind, flags, _, virtual_address, _, _, memory_size, _ = struct.unpack_from(
-            "<IIQQQQQQ", image, header_offset
+    if result.returncode != 0:
+        raise AssertionError(f"{target} batch runner failed: {result.stderr}")
+    outcomes = {}
+    for name in names:
+        outcomes[name] = (
+            int((work_dir / f"{name}.status").read_text()),
+            (work_dir / f"{name}.stdout").read_bytes().decode("utf-8", errors="replace"),
+            (work_dir / f"{name}.stderr").read_bytes().decode("utf-8", errors="replace"),
+            work_dir / f"{name}.state",
         )
-        if kind == 1 and flags & 2:
-            return virtual_address, memory_size
-    raise AssertionError("x86 ELF has no writable load segment")
+    return outcomes
 
 
-def read_arm_writable_segment(path):
-    image = path.read_bytes()
-    if image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
-        raise AssertionError("ARM emitter did not produce a little-endian ELF64 executable")
-    if struct.unpack_from("<H", image, 18)[0] != 183:
-        raise AssertionError("ARM ELF does not target AArch64")
+# ---------------------------------------------------------------------------
+# Shared assertions
+# ---------------------------------------------------------------------------
 
-    program_header_offset = struct.unpack_from("<Q", image, 32)[0]
-    program_header_size = struct.unpack_from("<H", image, 54)[0]
-    program_header_count = struct.unpack_from("<H", image, 56)[0]
-    for index in range(program_header_count):
-        header_offset = program_header_offset + index * program_header_size
-        kind, flags, _, virtual_address, _, _, memory_size, _ = struct.unpack_from(
-            "<IIQQQQQQ", image, header_offset
+class StateAssertions:
+    def assert_python_matches(self, label, script, expected):
+        result = run_python(script)
+        self.assertEqual(
+            result.stderr, expected["stderr"], f"{label}: Python emulator stderr"
         )
-        if kind == 1 and flags & 2:
-            return virtual_address, memory_size
-    raise AssertionError("ARM ELF has no writable load segment")
+        stdout, r0, registers, rc, storage = read_python_state(result.stdout)
+        self.assertEqual(result.returncode, expected["exit_status"], f"{label}: Python exit status")
+        self.assertEqual(stdout, expected["stdout"], f"{label}: Python program output")
+        self.assertEqual(r0, registers["R0"], f"{label}: Python return code line")
+        for index in range(16):
+            name = f"R{index}"
+            self.assertEqual(
+                registers[name],
+                expected_register(expected, name, 0),
+                f"{label}: Python final {name}",
+            )
+        self.assertEqual(rc, expected["rc"], f"{label}: Python final Rc")
+        self.assertEqual(storage.hex(), expected["storage_hex"], f"{label}: Python final storage")
+        return result
+
+    def assert_native_matches(self, label, target, executable, outcome, expected):
+        status, stdout, stderr, snapshot = outcome
+        self.assertEqual(status, expected["exit_status"], f"{label}: {target} exit status")
+        self.assertEqual(stdout, expected["stdout"], f"{label}: {target} program output")
+        self.assertEqual(stderr, expected["stderr"], f"{label}: {target} stderr")
+        self.assertTrue(snapshot.is_file() and snapshot.stat().st_size,
+                        f"{label}: {target} wrote no state snapshot")
+        registers, rc, storage = read_snapshot(snapshot)
+        data_base, _ = read_writable_segment(executable, NATIVE_TARGETS[target]["elf_machine"])
+        for index, value in enumerate(registers):
+            name = f"R{index}"
+            self.assertEqual(
+                value,
+                expected_register(expected, name, data_base),
+                f"{label}: {target} final {name}",
+            )
+        self.assertEqual(rc, expected["rc"], f"{label}: {target} final Rc")
+        self.assertEqual(storage.hex(), expected["storage_hex"], f"{label}: {target} final storage")
 
 
-class EmitterDifferentialTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not COMPILER.is_file():
-            raise RuntimeError("Build SimpleASM/compile before running this harness")
+# ---------------------------------------------------------------------------
+# Fixture corpus
+# ---------------------------------------------------------------------------
 
+class FixtureCorpusTests(unittest.TestCase):
     def test_fixture_corpus_has_expected_results(self):
         self.assertTrue(FIXTURE_SOURCES, "No emitter fixtures found")
         for source in FIXTURE_SOURCES:
             label = fixture_label(source)
             with self.subTest(fixture=label):
-                print(f"  fixture corpus: {label}", flush=True)
                 expected_file = source.with_suffix(".expected.json")
                 self.assertTrue(expected_file.is_file(), f"Missing results: {expected_file.name}")
-                expected = json.loads(expected_file.read_text())
+                expected = load_expected(source)
                 reference = source.with_suffix(".expected.py")
                 if source.parent == SHARED_FIXTURE_DIR and not expected.get("compile_error"):
                     self.assertTrue(reference.is_file(), f"Missing Python reference: {reference.name}")
 
-    def test_arm_emitter_writes_default_executable_file(self):
-        with tempfile.TemporaryDirectory(prefix="simpleasm-arm-output-") as temp_dir:
+    def test_expected_results_match_spec_reference(self):
+        """Every runtime expectation must agree with the independent SPEC interpreter."""
+        for source in runtime_fixtures():
+            label = fixture_label(source)
+            with self.subTest(fixture=label):
+                try:
+                    computed = spec_reference.run_source(source.read_text())
+                except spec_reference.UndefinedBehavior as error:
+                    self.fail(f"{label} depends on behavior the SPEC leaves undefined: {error}")
+                self.assertEqual(normalized_expected(load_expected(source)), computed)
+
+
+# ---------------------------------------------------------------------------
+# Compiler command line and diagnostics
+# ---------------------------------------------------------------------------
+
+class CompilerInterfaceTests(unittest.TestCase):
+    def test_default_output_paths(self):
+        expectations = {"python": ".py", "x86": ".out", "arm": ".out"}
+        for target, suffix in expectations.items():
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp_dir:
+                source = Path(temp_dir) / "program.sasm"
+                source.write_text(".CODE\nLI R0, d42\nEXIT\n")
+                result = compile_program(target, source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = source.with_suffix(suffix)
+                self.assertTrue(output.is_file(), f"{target} did not write {output.name}")
+                if target != "python":
+                    self.assertNotEqual(output.stat().st_mode & 0o111, 0)
+                    read_writable_segment(output, NATIVE_TARGETS[target]["elf_machine"])
+
+    def test_state_snapshot_options(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "program.sasm"
-            source.write_text(".CODE\nLI R0, d42\nEXIT\n")
-            result = subprocess.run(
-                [str(COMPILER), "--emit", "arm", str(source)],
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
-            output = source.with_suffix(".out")
-            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-            self.assertTrue(output.is_file())
-            self.assertNotEqual(output.stat().st_mode & 0o111, 0)
-            image = output.read_bytes()
-            self.assertEqual(image[:4], b"\x7fELF")
-            self.assertEqual(struct.unpack_from("<H", image, 18)[0], 183)
+            source.write_text(".CODE\nEXIT\n")
+            for target, details in NATIVE_TARGETS.items():
+                flag = details["state_flag"]
+                for fd in ("0", "1", "2", "-1"):
+                    with self.subTest(target=target, fd=fd):
+                        output = Path(temp_dir) / f"{target}-{fd}.out"
+                        result = subprocess.run(
+                            [str(COMPILER), "--emit", target, flag, fd, "-o", str(output), str(source)],
+                            capture_output=True, text=True, timeout=15, check=False,
+                        )
+                        self.assertNotEqual(result.returncode, 0, "SPEC requires fd 3 or higher")
+                        self.assertFalse(output.exists())
+                for other in ("python", "x86", "arm"):
+                    if other == target:
+                        continue
+                    with self.subTest(flag=flag, emit=other):
+                        result = subprocess.run(
+                            [str(COMPILER), "--emit", other, flag, "3", "-o",
+                             str(Path(temp_dir) / "wrong"), str(source)],
+                            capture_output=True, text=True, timeout=15, check=False,
+                        )
+                        self.assertNotEqual(result.returncode, 0)
 
     def test_emitters_reject_statically_invalid_fixtures(self):
         for source in FIXTURE_SOURCES:
-            expected_file = source.with_suffix(".expected.json")
-            expected = json.loads(expected_file.read_text())
-            expected_error = expected.get("compile_error")
+            expected_error = load_expected(source).get("compile_error")
             if not expected_error:
                 continue
-
             label = fixture_label(source)
-            with self.subTest(fixture=label):
-                print(f"  compile rejection: {label}", flush=True)
-                with tempfile.TemporaryDirectory(prefix="simpleasm-compile-rejection-") as temp_dir:
-                    work_dir = Path(temp_dir)
-                    python_output = work_dir / "program.py"
-                    x86_output = work_dir / "program.out"
-                    python_result = compile_program("python", source, python_output)
-                    x86_result = compile_program("x86", source, x86_output)
-                    arm_output = work_dir / "program.arm"
-                    arm_result = compile_arm_program(source, arm_output)
-
-                    self.assertNotEqual(python_result.returncode, 0)
-                    self.assertIn(
-                        expected_error.replace("x86", "Python", 1),
-                        python_result.stderr,
-                    )
-                    self.assertFalse(python_output.exists())
-                    self.assertNotEqual(x86_result.returncode, 0)
-                    self.assertIn(expected_error, x86_result.stderr)
-                    self.assertFalse(x86_output.exists())
-                    self.assertNotEqual(arm_result.returncode, 0)
-                    self.assertIn(
-                        re.sub(r"^x86\s+", "", expected_error, count=1),
-                        arm_result.stderr.decode(errors="replace"),
-                    )
-                    self.assertFalse(arm_output.exists())
-
-    def test_emitters_reject_invalid_memory_widths(self):
-        invalid_sources = {
-            "LMU zero width": ".DATA\nVALUE d0\n.CODE\nLMU R0, VALUE, d0\nEXIT\n",
-            "LMS width above eight": ".DATA\nVALUE d0\n.CODE\nLMS R0, VALUE, d9\nEXIT\n",
-            "ST zero width": ".DATA\nVALUE d0\n.CODE\nST R0, VALUE, d0\nEXIT\n",
-            "ST width above eight": ".DATA\nVALUE d0\n.CODE\nST R0, VALUE, d9\nEXIT\n",
-        }
-        with tempfile.TemporaryDirectory(prefix="simpleasm-invalid-width-") as temp_dir:
-            work_dir = Path(temp_dir)
-            for name, source_text in invalid_sources.items():
-                with self.subTest(width=name):
-                    print(f"  invalid width: {name}", flush=True)
-                    source = work_dir / f"{name.replace(' ', '-')}.sasm"
-                    source.write_text(source_text)
-                    for target in ("python", "x86", "arm"):
-                        output = work_dir / f"{source.stem}.{target}"
-                        if target == "arm":
-                            result = compile_arm_program(source, output)
-                            stderr = result.stderr.decode(errors="replace")
-                        else:
-                            result = compile_program(target, source, output)
-                            stderr = result.stderr
-                        self.assertNotEqual(result.returncode, 0, f"{target} accepted {name}")
-                        self.assertIn(
-                            "size must be between 1 and 8 bytes",
-                            stderr,
-                            f"Unexpected {target} diagnostic for {name}",
-                        )
+            # Fixture messages are written for x86; other emitters use their own name.
+            neutral_error = re.sub(r"^x86\s+", "", expected_error, count=1)
+            for target in ("python", "x86", "arm"):
+                with self.subTest(fixture=label, target=target):
+                    with tempfile.TemporaryDirectory() as temp_dir:
+                        output = Path(temp_dir) / "program.out"
+                        result = compile_program(target, source, output)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(neutral_error, result.stderr)
+                        self.assertIn(DIAGNOSTIC_NAMES[target], result.stderr)
                         self.assertFalse(output.exists())
 
+    def assert_all_emitters_reject(self, cases, targets=("python", "x86", "arm")):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work_dir = Path(temp_dir)
+            for name, (source_text, expected_error) in cases.items():
+                source = work_dir / "invalid.sasm"
+                source.write_text(source_text)
+                for target in targets:
+                    with self.subTest(case=name, target=target):
+                        output = work_dir / f"program.{target}"
+                        result = compile_program(target, source, output)
+                        self.assertNotEqual(result.returncode, 0, f"{target} accepted {name}")
+                        self.assertIn(expected_error, result.stderr)
+                        self.assertFalse(output.exists())
+
+    def test_emitters_reject_invalid_memory_widths(self):
+        cases = {}
+        for opcode in ("LMU", "LMS", "ST"):
+            for width in ("d0", "d9", "d-1"):
+                cases[f"{opcode} width {width}"] = (
+                    f".DATA\nVALUE d0\n.CODE\n{opcode} R0, VALUE, {width}\nEXIT\n",
+                    "size must be between 1 and 8 bytes",
+                )
+        self.assert_all_emitters_reject(cases)
+
+    def test_emitters_reject_out_of_range_shifts(self):
+        cases = {}
+        for opcode in ("LSH", "RSH", "RSHS"):
+            for shift in ("d64", "d-1", "d1000"):
+                cases[f"{opcode} {shift}"] = (
+                    f".CODE\n{opcode} R1, {shift}\nEXIT\n",
+                    "hift must be between 0 and 63",
+                )
+        self.assert_all_emitters_reject(cases)
+
+    def test_emitters_reject_invalid_condition_codes(self):
+        cases = {
+            "single digit": (".CODE\nX BRC X, 2\nEXIT\n", "BRC condition"),
+            "out of range immediate": (".CODE\nX BRC X, d4\nEXIT\n", "BRC"),
+        }
+        self.assert_all_emitters_reject(cases)
+
     def test_native_emitters_reject_registers_outside_simpleasm_range(self):
-        invalid_sources = {
+        cases = {
             "R16 instruction operand": (".CODE\nLI R16, d1\nEXIT\n", "register"),
             "condition register as general register": (
                 ".CODE\nLI Rc, d1\nEXIT\n",
                 "must be a general register",
             ),
         }
-        with tempfile.TemporaryDirectory(prefix="simpleasm-invalid-register-") as temp_dir:
-            work_dir = Path(temp_dir)
-            for name, (source_text, expected_error) in invalid_sources.items():
-                with self.subTest(source=name):
-                    print(f"  invalid native register: {name}", flush=True)
-                    source = work_dir / "invalid.sasm"
-                    source.write_text(source_text)
-                    for target in ("x86", "arm"):
-                        output = work_dir / f"program.{target}"
-                        if target == "arm":
-                            result = compile_arm_program(source, output)
-                            stderr = result.stderr.decode(errors="replace")
-                        else:
-                            result = compile_program(target, source, output)
-                            stderr = result.stderr
-                        self.assertNotEqual(
-                            result.returncode, 0, f"{target} accepted {name}"
-                        )
-                        self.assertIn(expected_error, stderr)
-                        self.assertFalse(output.exists())
+        self.assert_all_emitters_reject(cases, targets=("x86", "arm"))
 
-    def test_runtime_fixtures_match_between_emitters(self):
-        docker_error = docker_unavailable_reason()
-        if docker_error:
-            self.skipTest(docker_error)
+    # Known compiler bug: the Python emitter accepts Rc as a general register in
+    # LR, CMP and as an address base, while x86 and ARM reject the same
+    # programs. The SPEC only allows R0-R15 as Rx/Ry operands. Remove the
+    # decorator once all emitters agree.
+    @unittest.expectedFailure
+    def test_all_emitters_reject_condition_register_operands(self):
+        cases = {
+            "LR source": (".CODE\nLR R0, Rc\nEXIT\n", "register"),
+            "CMP operand": (".CODE\nCMP Rc, R0\nEXIT\n", "register"),
+            "address base": (".CODE\nLA R0, [Rc]\nEXIT\n", "register"),
+            "LI destination": (".CODE\nLI Rc, d1\nEXIT\n", "register"),
+        }
+        self.assert_all_emitters_reject(cases)
 
-        for source in FIXTURE_SOURCES:
-            expected_file = source.with_suffix(".expected.json")
-            expected = json.loads(expected_file.read_text())
-            if expected.get("compile_error"):
-                continue
 
+# ---------------------------------------------------------------------------
+# Runtime: fixtures
+# ---------------------------------------------------------------------------
+
+class PythonRuntimeTests(StateAssertions, unittest.TestCase):
+    def test_runtime_fixtures(self):
+        for source in runtime_fixtures():
             label = fixture_label(source)
-            with self.subTest(fixture=label):
-                print(f"  differential fixture: {label}", flush=True)
-                with tempfile.TemporaryDirectory(prefix="simpleasm-differential-") as temp_dir:
-                    work_dir = Path(temp_dir)
-                    python_output = work_dir / "program.py"
-                    x86_output = work_dir / "program.out"
-                    snapshot = work_dir / "state.bin"
-                    python_compile = compile_program("python", source, python_output)
-                    self.assertEqual(
-                        python_compile.returncode,
-                        0,
-                        f"Python compiler failed for {source.name}:\n{python_compile.stderr}",
-                    )
-                    x86_compile = compile_program(
-                        "x86", source, x86_output, state_snapshot=True
-                    )
-                    self.assertEqual(
-                        x86_compile.returncode,
-                        0,
-                        f"x86 compiler failed for {source.name}:\n{x86_compile.stderr}",
-                    )
+            with self.subTest(fixture=label), tempfile.TemporaryDirectory() as temp_dir:
+                script = Path(temp_dir) / "program.py"
+                compiled = compile_program("python", source, script)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                result = self.assert_python_matches(label, script, load_expected(source))
 
-                    env = os.environ.copy()
-                    env["PYTHONDONTWRITEBYTECODE"] = "1"
-                    python_result = subprocess.run(
-                        [sys.executable, str(python_output)],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        check=False,
-                        env=env,
-                    )
-                    x86_result = subprocess.run(
-                        [
-                            "docker", "run", "--rm", "--platform", "linux/amd64",
-                            "--quiet",
-                            "--volume", f"{work_dir}:/work",
-                            "--workdir", "/work",
-                            DOCKER_IMAGE,
-                            "sh", "-c", "exec 3>state.bin; exec ./program.out",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                        check=False,
-                    )
-                    self.assertEqual(
-                        python_result.returncode,
-                        expected["exit_status"],
-                        f"Python exit differs for {source.name}",
-                    )
-                    self.assertEqual(x86_result.returncode, expected["exit_status"])
-                    self.assertEqual(x86_result.stdout, expected["stdout"])
-                    self.assertEqual(x86_result.stderr, expected["stderr"])
-                    self.assertTrue(snapshot.is_file(), f"No state snapshot for {source.name}")
+                reference = source.with_suffix(".expected.py")
+                if reference.is_file():
+                    reference_result = run_python(reference)
+                    self.assertEqual(result.returncode, reference_result.returncode)
+                    self.assertEqual(result.stdout, reference_result.stdout)
+                    self.assertEqual(result.stderr, reference_result.stderr)
 
-                    python_stdout, python_r0, python_registers, python_rc, python_storage = (
-                        read_python_state(python_result.stdout)
-                    )
-                    x86_registers, x86_rc, x86_storage = read_snapshot(snapshot)
-                    self.assertEqual(python_result.returncode, x86_result.returncode)
-                    self.assertEqual(python_stdout, x86_result.stdout)
-                    self.assertEqual(python_result.stderr, x86_result.stderr)
-                    self.assertEqual(python_r0, expected["registers"].get("R0", 0))
-                    self.assertEqual(python_rc, x86_rc)
-                    self.assertEqual(x86_rc, expected["rc"])
-                    self.assertEqual(
-                        python_storage[:len(x86_storage)],
-                        x86_storage,
-                        "Declared storage differs between emitters",
-                    )
-                    self.assertEqual(x86_storage.hex(), expected["storage_hex"])
 
-                    data_base, data_size = read_writable_segment(x86_output)
-                    for index, x86_value in enumerate(x86_registers):
-                        name = f"R{index}"
-                        python_value = python_registers[name]
-                        expected_value = expected["registers"].get(name, 0)
-                        self.assertEqual(
-                            x86_value,
-                            expected_value,
-                            f"x86 reference state differs for {name}",
-                        )
-                        if (
-                            data_base <= x86_value < data_base + data_size
-                            and x86_value - data_base == python_value
-                        ):
-                            continue
-                        self.assertEqual(
-                            x86_value,
-                            python_value,
-                            f"Final {name} differs between emitters",
-                        )
+class NativeRuntimeMixin(StateAssertions):
+    target = None
 
-                    reference = source.with_suffix(".expected.py")
-                    if reference.is_file():
-                        reference_result = subprocess.run(
-                            [sys.executable, str(reference)],
-                            capture_output=True,
-                            text=True,
-                            timeout=5,
-                            check=False,
-                            env=env,
-                        )
-                        self.assertEqual(
-                            python_result.returncode,
-                            reference_result.returncode,
-                            f"Python exit differs from reference for {source.name}",
-                        )
-                        self.assertEqual(
-                            python_result.stdout,
-                            reference_result.stdout,
-                            f"Python output differs from reference for {source.name}",
-                        )
-                        self.assertEqual(
-                            python_result.stderr,
-                            reference_result.stderr,
-                            f"Python stderr differs from reference for {source.name}",
-                        )
-                print(f"  passed: {label}", flush=True)
+    def setUp(self):
+        reason = cached_docker_reason(NATIVE_TARGETS[self.target]["platform"])
+        if reason:
+            self.skipTest(reason)
 
-    def test_arm_runtime_fixtures_match_python(self):
-        docker_error = docker_unavailable_reason(ARM_DOCKER_PLATFORM)
-        if docker_error:
-            self.skipTest(docker_error)
-
-        for source in FIXTURE_SOURCES:
-            expected_file = source.with_suffix(".expected.json")
-            expected = json.loads(expected_file.read_text())
-            if expected.get("compile_error"):
-                continue
-
-            label = fixture_label(source)
-            with self.subTest(fixture=label):
-                print(f"  ARM differential fixture: {label}", flush=True)
-                with tempfile.TemporaryDirectory(
-                    prefix="simpleasm-arm-differential-"
-                ) as temp_dir:
-                    work_dir = Path(temp_dir)
-                    python_output = work_dir / "program.py"
-                    arm_output = work_dir / "program.arm"
-                    python_compile = compile_program("python", source, python_output)
-                    self.assertEqual(
-                        python_compile.returncode,
-                        0,
-                        f"Python compiler failed for {source.name}:\n{python_compile.stderr}",
-                    )
-                    arm_compile = compile_arm_program(
-                        source, arm_output, state_snapshot=True
-                    )
-                    self.assertEqual(
-                        arm_compile.returncode,
-                        0,
-                        f"ARM compiler failed for {source.name}:\n"
-                        f"{arm_compile.stderr.decode(errors='replace')}",
-                    )
-
-                    env = os.environ.copy()
-                    env["PYTHONDONTWRITEBYTECODE"] = "1"
-                    python_result = subprocess.run(
-                        [sys.executable, str(python_output)],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        check=False,
-                        env=env,
-                    )
-                    arm_result = subprocess.run(
-                        [
-                            "docker",
-                            "run",
-                            "--rm",
-                            "--quiet",
-                            "--platform",
-                            ARM_DOCKER_PLATFORM,
-                            "--volume",
-                            f"{work_dir}:/work",
-                            "--workdir",
-                            "/work",
-                            DOCKER_IMAGE,
-                            "sh",
-                            "-c",
-                            "exec 3>state.bin; exec ./program.arm",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                        check=False,
-                    )
-
-                    (
-                        python_stdout,
-                        python_r0,
-                        python_registers,
-                        python_rc,
-                        python_storage,
-                    ) = read_python_state(
-                        python_result.stdout
-                    )
-                    self.assertEqual(
-                        python_result.returncode,
-                        expected["exit_status"],
-                        f"Python exit differs for {source.name}",
-                    )
-                    self.assertEqual(arm_result.returncode, expected["exit_status"])
-                    self.assertEqual(arm_result.stdout, expected["stdout"])
-                    self.assertEqual(arm_result.stderr, expected["stderr"])
-                    self.assertEqual(python_stdout, arm_result.stdout)
-                    self.assertEqual(python_result.stderr, arm_result.stderr)
-                    self.assertEqual(python_r0, expected["registers"].get("R0", 0))
-                    arm_registers, arm_rc, arm_storage = read_snapshot(
-                        work_dir / "state.bin"
-                    )
-                    self.assertEqual(arm_rc, python_rc)
-                    self.assertEqual(arm_rc, expected["rc"])
-                    self.assertEqual(arm_storage, python_storage[:len(arm_storage)])
-                    self.assertEqual(arm_storage.hex(), expected["storage_hex"])
-                    data_base, data_size = read_arm_writable_segment(arm_output)
-                    for index, arm_value in enumerate(arm_registers):
-                        name = f"R{index}"
-                        python_value = python_registers[name]
-                        expected_value = expected["registers"].get(name, 0)
-                        if data_base <= arm_value < data_base + data_size:
-                            self.assertEqual(
-                                arm_value - data_base,
-                                python_value,
-                                f"ARM address differs for {name}",
-                            )
-                            continue
-                        self.assertEqual(
-                            arm_value,
-                            python_value,
-                            f"ARM {name} differs from Python state",
-                        )
-                        self.assertEqual(
-                            arm_value,
-                            expected_value,
-                            f"ARM reference state differs for {name}",
-                        )
-                print(f"  passed: {label}", flush=True)
-
-    def test_arm_state_snapshot_captures_guest_state_on_exit_and_fallthrough(self):
-        docker_error = docker_unavailable_reason(ARM_DOCKER_PLATFORM)
-        if docker_error:
-            self.skipTest(docker_error)
-
-        with tempfile.TemporaryDirectory(prefix="simpleasm-arm-snapshot-") as temp_dir:
+    def test_runtime_fixtures(self):
+        sources = runtime_fixtures()
+        with tempfile.TemporaryDirectory(prefix=f"simpleasm-{self.target}-") as temp_dir:
             work_dir = Path(temp_dir)
-            for ending in ("EXIT\n", ""):
-                with self.subTest(ending=ending or "fallthrough"):
-                    source = work_dir / ("explicit-exit.sasm" if ending else "fallthrough.sasm")
-                    source.write_text(
-                        ".DATA\nVALUE d7\n.CODE\n"
-                        "LI R10, d42\nLI R0, d5\nLI R1, d1\n"
-                        "CMP R1, R0\nST R10, VALUE, d8\n" + ending
-                    )
-                    executable = work_dir / "program.arm"
-                    compile_result = compile_arm_program(
-                        source, executable, state_snapshot=True
-                    )
-                    self.assertEqual(
-                        compile_result.returncode,
-                        0,
-                        compile_result.stderr.decode(errors="replace"),
+            names = {}
+            for index, source in enumerate(sources):
+                name = f"f{index:03d}"
+                compiled = compile_program(
+                    self.target, source, work_dir / f"{name}.exe", state_snapshot=True
+                )
+                self.assertEqual(compiled.returncode, 0, f"{fixture_label(source)}: {compiled.stderr}")
+                names[name] = source
+            outcomes = run_native_batch(self.target, work_dir, list(names))
+            for name, source in names.items():
+                label = fixture_label(source)
+                with self.subTest(fixture=label):
+                    self.assert_native_matches(
+                        label, self.target, work_dir / f"{name}.exe", outcomes[name],
+                        load_expected(source),
                     )
 
-                    run_result = subprocess.run(
-                        [
-                            "docker",
-                            "run",
-                            "--rm",
-                            "--quiet",
-                            "--platform",
-                            ARM_DOCKER_PLATFORM,
-                            "--volume",
-                            f"{work_dir}:/work",
-                            "--workdir",
-                            "/work",
-                            DOCKER_IMAGE,
-                            "sh",
-                            "-c",
-                            "exec 3>state.bin; exec ./program.arm",
-                        ],
-                        capture_output=True,
-                        timeout=60,
-                        check=False,
+    def test_random_programs(self):
+        programs = generate_programs(FUZZ_SEED, FUZZ_COUNT)
+        with tempfile.TemporaryDirectory(prefix=f"simpleasm-{self.target}-fuzz-") as temp_dir:
+            work_dir = Path(temp_dir)
+            for name, (text, _) in programs.items():
+                source = work_dir / f"{name}.sasm"
+                source.write_text(text)
+                compiled = compile_program(
+                    self.target, source, work_dir / f"{name}.exe", state_snapshot=True
+                )
+                self.assertEqual(compiled.returncode, 0, f"{name}: {compiled.stderr}\n{text}")
+            outcomes = run_native_batch(self.target, work_dir, list(programs))
+            for name, (text, expected) in programs.items():
+                with self.subTest(program=name, seed=FUZZ_SEED):
+                    self.assert_native_matches(
+                        f"{name} (seed {FUZZ_SEED})\n{text}", self.target,
+                        work_dir / f"{name}.exe", outcomes[name], expected,
                     )
-                    self.assertEqual(run_result.returncode, 5)
-                    registers, condition, storage = read_snapshot(work_dir / "state.bin")
-                    self.assertEqual(registers[0], 5)
-                    self.assertEqual(registers[1], 1)
-                    self.assertEqual(registers[10], 42)
-                    self.assertEqual(condition, 1)
-                    self.assertEqual(storage, (42).to_bytes(8, "little"))
 
+    # Known compiler bug: a store past the end of declared storage silently
+    # overwrites the native emitters' internal spill slots and condition state,
+    # changing guest registers that the program never wrote. The SPEC leaves
+    # runtime out-of-bounds accesses unspecified, but no access should change a
+    # register. Remove the decorator once runtime stores are bounds-checked or
+    # internal state is moved out of reach.
+    @unittest.expectedFailure
+    def test_runtime_out_of_bounds_store_preserves_registers(self):
+        source_text = (
+            ".DATA\nCELL d0\n.CODE\n"
+            "LI R9, d5\nLI R10, d6\nLI R11, d7\nLI R12, d8\nLI R13, d9\n"
+            "LI R14, d10\nLI R15, d11\nLI R1, d1\nLI R2, d2\nCMP R1, R2\n"
+            "LA R3, CELL\nLI R4, d-1\nLI R5, d0\n"
+            "LOOP ADDI R3, d8\nST R4, [R3], d8\nADDI R5, d1\n"
+            "LI R6, d12\nCMP R5, R6\nBRC LOOP, 01\n"
+            "LI R1, d1\nLI R2, d2\nCMP R1, R2\nEXIT\n"
+        )
+        with tempfile.TemporaryDirectory(prefix=f"simpleasm-{self.target}-oob-") as temp_dir:
+            work_dir = Path(temp_dir)
+            source = work_dir / "oob.sasm"
+            source.write_text(source_text)
+            compiled = compile_program(self.target, source, work_dir / "oob.exe", state_snapshot=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            status, _, _, snapshot = run_native_batch(self.target, work_dir, ["oob"])["oob"]
+            self.assertEqual(status, 0)
+            registers, rc, _ = read_snapshot(snapshot)
+            self.assertEqual(list(registers[9:16]), [5, 6, 7, 8, 9, 10, 11])
+            self.assertEqual(rc, 1)
+
+
+class X86RuntimeTests(NativeRuntimeMixin, unittest.TestCase):
+    target = "x86"
+
+
+class ArmRuntimeTests(NativeRuntimeMixin, unittest.TestCase):
+    target = "arm"
+
+
+# ---------------------------------------------------------------------------
+# Runtime: random programs
+# ---------------------------------------------------------------------------
+
+INTERESTING_VALUES = [
+    0, 1, 2, 3, 7, 255, 256, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000,
+    0xFFFFFFFF, 0x100000000, 0x7FFFFFFFFFFFFFFF, -1, -2, -128, -32768,
+    -(1 << 31), -(1 << 63),
+]
+
+
+def random_immediate(rng):
+    choice = rng.random()
+    if choice < 0.5:
+        value = rng.choice(INTERESTING_VALUES) + rng.choice((0, 0, -1, 1))
+    elif choice < 0.8:
+        value = rng.randint(-1000, 1000)
+    else:
+        value = rng.randint(-(1 << 63), (1 << 63) - 1)
+    value = max(-(1 << 63), min((1 << 63) - 1, value))
+    if value >= 0 and rng.random() < 0.3:
+        return f"x{value:X}" if rng.random() < 0.5 else f"b{value:b}"
+    return f"d{value}"
+
+
+def generate_program(rng):
+    """Build a random terminating program whose behavior the SPEC fully defines."""
+    data_lines = [".DATA", "BUF d0", "BUF2 d0", "BUF3 d0", "BUF4 d0", "MSG t'fuzz!'"]
+    code = [".CODE"]
+    buffer_size = 32
+    label_count = 0
+    pending_labels = []
+    regs = [f"R{index}" for index in range(16)]
+
+    def register():
+        # Bias towards spilled registers, where native code generation is trickiest.
+        if rng.random() < 0.5:
+            return f"R{rng.randint(9, 15)}"
+        return rng.choice(regs)
+
+    for _ in range(rng.randint(10, 60)):
+        roll = rng.random()
+        prefix = ""
+        for entry in pending_labels:
+            entry[1] -= 1
+        due = [entry for entry in pending_labels if entry[1] <= 0]
+        if due:
+            # Forward branches only, so every program terminates.
+            pending_labels.remove(due[0])
+            prefix = due[0][0] + " "
+        x, y = register(), register()
+        if roll < 0.15:
+            code.append(f"{prefix}LI {x}, {random_immediate(rng)}")
+        elif roll < 0.55:
+            op = rng.choice(["ADD", "SUB", "AND", "OR", "XOR", "MUL", "MULS", "LR"])
+            code.append(f"{prefix}{op} {x}, {y}")
+        elif roll < 0.62:
+            op = rng.choice(["DIV", "DIVS"])
+            # Force a non-zero divisor without fixing its value.
+            scratch = register()
+            code.append(f"{prefix}LI {scratch}, d1")
+            code.append(f"OR {y}, {scratch}")
+            code.append(f"{op} {x}, {y}")
+        elif roll < 0.70:
+            op = rng.choice(["ADDI", "SUBI"])
+            code.append(f"{prefix}{op} {x}, {random_immediate(rng)}")
+        elif roll < 0.78:
+            op = rng.choice(["LSH", "RSH", "RSHS"])
+            code.append(f"{prefix}{op} {x}, d{rng.choice([0, 1, 7, 31, 32, 33, 62, 63, rng.randint(0, 63)])}")
+        elif roll < 0.88:
+            width = rng.randint(1, 8)
+            offset = rng.randint(0, buffer_size - width)
+            op = rng.choice(["ST", "LMU", "LMS"])
+            if rng.random() < 0.5:
+                address = f"BUF + d{offset}" if offset else "BUF"
+            else:
+                base = register()
+                while base == x:
+                    base = register()
+                if rng.random() < 0.3:
+                    # Negative displacement: point past the target and step back.
+                    code.append(f"{prefix}LA {base}, BUF + d{offset + 1}")
+                    address = f"[{base} - d1]"
+                else:
+                    split = rng.randint(0, offset)
+                    code.append(f"{prefix}LA {base}, BUF + d{split}")
+                    displacement = offset - split
+                    address = f"[{base} + d{displacement}]" if displacement else f"[{base}]"
+                prefix = ""
+            code.append(f"{prefix}{op} {x}, {address}, d{width}")
+            if address.startswith("["):
+                # Addresses differ between emitters, so overwrite the base afterwards.
+                base = address[1:].split()[0].rstrip("]")
+                if base != x or op == "ST":
+                    code.append(f"LI {base}, {random_immediate(rng)}")
+        elif roll < 0.97:
+            op = rng.choice(["CMP", "CMPS"])
+            label_count += 1
+            label = f"L{label_count}"
+            code.append(f"{prefix}{op} {x}, {y}")
+            code.append(f"BRC {label}, {rng.choice(['00', '01', '10', '11'])}")
+            pending_labels.append([label, rng.randint(1, 6)])
+        else:
+            code.append(f"{prefix}WRTE MSG + d{rng.randint(0, 5)}")
+
+    for label, _ in pending_labels:
+        code.append(f"{label} LR R0, R0")
+    if rng.random() < 0.8:
+        code.append("EXIT")
+    return "\n".join(data_lines + code) + "\n"
+
+
+def generate_programs(seed, count):
+    rng = random.Random(seed)
+    programs = {}
+    while len(programs) < count:
+        text = generate_program(rng)
+        try:
+            expected = spec_reference.run_source(text, step_limit=10_000)
+        except spec_reference.UndefinedBehavior:
+            continue
+        programs[f"p{len(programs):03d}"] = (text, expected)
+    return programs
+
+
+class PythonRandomProgramTests(StateAssertions, unittest.TestCase):
+    def test_random_programs(self):
+        programs = generate_programs(FUZZ_SEED, FUZZ_COUNT)
+        with tempfile.TemporaryDirectory(prefix="simpleasm-python-fuzz-") as temp_dir:
+            work_dir = Path(temp_dir)
+            for name, (text, expected) in programs.items():
+                with self.subTest(program=name, seed=FUZZ_SEED):
+                    source = work_dir / f"{name}.sasm"
+                    source.write_text(text)
+                    script = work_dir / f"{name}.py"
+                    compiled = compile_program("python", source, script)
+                    self.assertEqual(compiled.returncode, 0, f"{compiled.stderr}\n{text}")
+                    self.assert_python_matches(f"{name} (seed {FUZZ_SEED})\n{text}", script, expected)
+
+
+# ---------------------------------------------------------------------------
 
 def main():
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(EmitterDifferentialTests)
+    if not COMPILER.is_file():
+        print("Build SimpleASM/compile before running this harness", file=sys.stderr)
+        return 1
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2, stream=sys.stdout).run(suite)
-    docker_skip_reasons = [
+    docker_skip_reasons = sorted({
         reason
         for _, reason in result.skipped
-        if reason.startswith(
-            ("Docker is required", "Docker is unavailable", "Docker cannot", "Docker could")
-        )
-    ]
+        if reason.startswith(("Docker is required", "Docker is unavailable", "Docker cannot", "Docker could"))
+    })
     if docker_skip_reasons:
-        print("Docker unavailable; native runtime differential tests were skipped:")
+        print("Docker unavailable; some native runtime tests were skipped:")
         for reason in docker_skip_reasons:
             print(f"  {reason}")
     return 0 if result.wasSuccessful() else 1

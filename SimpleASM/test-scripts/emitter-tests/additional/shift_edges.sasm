@@ -1,0 +1,31 @@
+* SPEC: LSH/RSH are logical shifts, RSHS is arithmetic. Shift counts 0 and 63
+* are the extremes of the legal range.
+.CODE
+        LI      R1, d-1
+        LSH     R1, d63
+        LI      R2, d-1
+        RSH     R2, d63
+        LI      R3, d-2
+        RSHS    R3, d63
+        LI      R4, d5
+        LSH     R4, d0
+        LI      R5, d5
+        RSH     R5, d0
+        LI      R6, d5
+        RSHS    R6, d0
+        LI      R7, d-16
+        RSH     R7, d2
+        LI      R8, d-16
+        RSHS    R8, d2
+        LI      R9, d64
+        RSHS    R9, d3
+        LI      R10, d1
+        LSH     R10, d40
+        LI      R11, d-9223372036854775808
+        RSHS    R11, d62
+        LI      R12, x0123456789ABCDEF
+        LSH     R12, d32
+        LI      R13, x0123456789ABCDEF
+        RSH     R13, d32
+        LI      R0, d0
+        EXIT

@@ -13,7 +13,8 @@ parsed-program output to the paired `parser/*.expected.txt` snapshots. Its
 fixtures cover every opcode, operand type, immediate type, addressing form,
 label handling, data-only and code-only programs, and empty input. It also
 checks malformed numeric values, text commas, exact register and label syntax,
-unknown labels, and invalid operand counts and types.
+unknown labels, invalid operand counts and types, out-of-range immediates,
+duplicate code and `DEF` labels, and malformed addresses and text.
 
 ### Emitters
 
@@ -24,19 +25,52 @@ suite from the repository root:
 python3 SimpleASM/test-scripts/test_emitters.py
 ```
 
-The combined harness reads its complete fixture corpus from
-`emitter-tests/shared/` and `emitter-tests/additional/`; it no longer reads
-fixtures from the separate emitter-specific directories. Each valid fixture is
-compiled and run through the Python, x86, and ARM emitters, comparing process
-status and program output. The x86 tests additionally compare final registers,
-condition state, and declared storage using x86 state snapshots, and normalize
-x86 native data addresses against Python byte offsets. ARM runtime tests use
-`linux/arm64` containers and compare observable behavior with the Python
-emulator. Paired Python reference scripts and x86 JSON snapshots remain as
-independent checks. Statically invalid accesses and division by zero must be
-rejected by all emitters. The suite also checks invalid memory widths and
-native-emitter register restrictions. Docker is required to execute generated ELF
-files; x86 tests use `linux/amd64` and ARM tests use `linux/arm64`.
+The harness reads its fixture corpus from `emitter-tests/shared/` and
+`emitter-tests/additional/`. Each runtime fixture has an `.expected.json`
+holding the final state the SPEC requires: exit status, standard output and
+error, registers R0-R15, `Rc`, and the complete program storage. A register
+that holds a data address is written as `"data+N"` (byte N of storage); the
+Python emulator must hold N and the native targets the writable segment's
+virtual address plus N. Every emitter is checked against the expectations
+directly, not only against another emitter, so a bug shared by two emitters
+still fails.
+
+The expectations are themselves verified by `spec_reference.py`, a small
+SimpleASM interpreter written from `SimpleASM/SPEC.md` that shares no code with
+the compiler. It refuses programs whose result the SPEC leaves undefined
+(runtime out-of-bounds accesses, runtime division by zero, or arithmetic on
+data addresses), so no fixture can depend on unspecified behavior. To write the
+expected results for a new fixture, run
+`python3 SimpleASM/test-scripts/spec_reference.py path/to/fixture.sasm` and
+review the output before saving it as `fixture.expected.json`. Fixtures in
+`shared/` also keep a hand-written `.expected.py` reference script.
+
+The suite also generates random, always-terminating programs (biased towards
+the spilled registers R9-R15) and compares every emitter with
+`spec_reference.py`. Set `SIMPLEASM_FUZZ_SEED` and `SIMPLEASM_FUZZ_COUNT` to
+change the seed (default 1) and number of programs (default 150); a failure
+prints the program and its seed.
+
+Compiler checks cover default output paths, state-snapshot options, statically
+invalid accesses and division by zero, invalid memory widths and shift
+amounts, invalid condition codes, and register restrictions. Two tests are
+marked `expectedFailure` because they document known compiler bugs: the Python
+emitter accepts `Rc` as a general register, and native runtime stores past the
+end of storage overwrite spilled registers and `Rc`. Remove the decorator when
+the bug is fixed.
+
+Python runtime tests always run. Docker is required to execute generated ELF
+files; x86 tests use `linux/amd64` and ARM tests use `linux/arm64`, and each
+target runs all its programs in a single container. When Docker, or one of
+those platforms, is unavailable, the affected runtime tests are skipped and
+listed in a summary at the end of the run.
+
+To run the ARM tests, Docker must be able to start `linux/arm64` containers. On
+an arm64 host (Apple Silicon, AArch64 Linux) they run natively. On x86-64
+Linux, register QEMU emulation first, for example with
+`docker run --privileged --rm tonistiigi/binfmt --install arm64`. Confirm with
+`docker run --rm --platform linux/arm64 ubuntu:24.04 uname -m`, which should
+print `aarch64`. See the top-level README for more detail.
 
 For x86-64 ELF tests on macOS, run the generated executable in an `amd64` Linux
 container. `--x86-state-fd 3` enables a final-state snapshot on inherited file

@@ -1,0 +1,30 @@
+* Division with every combination of directly mapped and spilled dividend and
+* divisor (x86 uses RAX/RDX as division scratch).
+.CODE
+        LI      R0, d100
+        LI      R1, d7
+        DIV     R0, R1
+        LI      R2, d-100
+        LI      R12, d7
+        DIVS    R2, R12
+        LI      R13, d100
+        LI      R3, d-7
+        DIVS    R13, R3
+        LI      R14, d1000
+        LI      R15, d9
+        DIV     R14, R15
+        LI      R9, d81
+        LI      R8, d9
+        DIV     R9, R8
+        LI      R10, d81
+        DIV     R8, R10
+        LI      R4, d17
+        LI      R5, d5
+        DIVS    R4, R5
+        LI      R6, d33
+        LI      R7, d4
+        DIV     R6, R7
+        LI      R11, d5
+        LI      R1, d55
+        DIVS    R1, R11
+        EXIT

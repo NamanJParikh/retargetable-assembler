@@ -1,0 +1,28 @@
+* All 16 registers and Rc must keep their values across WRTE, which makes a
+* system call (native syscalls clobber some machine registers).
+.DATA
+MSG     t'.'
+.CODE
+        LI      R0, d100
+        LI      R1, d101
+        LI      R2, d102
+        LI      R3, d103
+        LI      R4, d104
+        LI      R5, d105
+        LI      R6, d106
+        LI      R7, d107
+        LI      R8, d108
+        LI      R9, d109
+        LI      R10, d110
+        LI      R11, d111
+        LI      R12, d112
+        LI      R13, d113
+        LI      R14, d114
+        LI      R15, d115
+        CMP     R15, R0
+        WRTE    MSG
+        WRTE    MSG
+        LA      R15, MSG
+        WRTE    [R15]
+        LI      R15, d115
+        EXIT
