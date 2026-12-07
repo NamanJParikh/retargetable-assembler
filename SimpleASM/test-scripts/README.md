@@ -41,8 +41,10 @@ still fails.
 The expectations are themselves verified by `spec_reference.py`, a small
 SimpleASM interpreter written from `SimpleASM/SPEC.md` that shares no code with
 the compiler. It refuses programs whose result the SPEC leaves undefined
-(reading a register before writing it, runtime out-of-bounds accesses,
-runtime division by zero, or arithmetic on data addresses), so no fixture can depend on unspecified behavior. To write the
+(reading a register before writing it, runtime division by zero, or
+arithmetic on data addresses), so no fixture can depend on unspecified
+behavior. A runtime out-of-bounds access raises `OutOfBounds`, which records
+the output written before the program stopped with status 1. To write the
 expected results for a new fixture, run
 `python3 SimpleASM/test-scripts/spec_reference.py path/to/fixture.sasm` and
 review the output before saving it as `fixture.expected.json`.
@@ -65,12 +67,12 @@ amounts, invalid condition codes, and register restrictions, including `Rc`
 used as a general register or address base on every target.
 
 The runtime bounds tests run loads, stores, and `WRTE` just past either end of
-storage, and accesses right at its edges, on all three targets. The SPEC
-leaves out-of-bounds results undefined, so these tests check the compiler's
-documented runtime bounds checks (see "Runtime Bounds Checks" in the SPEC's
-technical sections) rather than the language: an out-of-bounds access must
-stop the program with status 1, and an in-bounds access at the edge must leave
-the spilled registers R9-R15 and `Rc` untouched.
+storage, and accesses right at its edges, on all three targets, and check
+them against `spec_reference.py` too. As the SPEC's "Memory Bounds" section
+requires, an out-of-bounds access must stop the program with status 1. An
+in-bounds access at the edge must also leave the spilled registers R9-R15 and
+`Rc` untouched, which checks the compiler's layout (see "Runtime Bounds
+Checks" in the SPEC's technical sections).
 
 Python runtime tests always run. Docker is required to execute generated ELF
 files; x86 tests use `linux/amd64` and ARM tests use `linux/arm64`, and each

@@ -324,7 +324,25 @@ class FixtureCorpusTests(unittest.TestCase):
                     computed = spec_reference.run_source(source.read_text())
                 except spec_reference.UndefinedBehavior as error:
                     self.fail(f"{label} depends on behavior the SPEC leaves undefined: {error}")
+                except spec_reference.OutOfBounds as error:
+                    self.fail(
+                        f"{label} stops on an out-of-bounds access ({error}); add it to "
+                        "RUNTIME_BOUNDS_PROGRAMS instead"
+                    )
                 self.assertEqual(load_expected(source), computed)
+
+    def test_runtime_bounds_programs_match_spec_reference(self):
+        """The bounds programs must stop, or not, exactly where the SPEC says."""
+        for name, (text, trapped) in RUNTIME_BOUNDS_PROGRAMS.items():
+            with self.subTest(program=name):
+                try:
+                    results = spec_reference.run_source(text)
+                except spec_reference.OutOfBounds as error:
+                    self.assertTrue(trapped, f"SPEC stops {name}: {error}")
+                    self.assertEqual(error.stdout, "")
+                else:
+                    self.assertFalse(trapped, f"SPEC does not stop {name}")
+                    self.assertEqual(results["stdout"], RUNTIME_BOUNDS_STDOUT.get(name, ""))
 
 
 # ---------------------------------------------------------------------------
@@ -471,10 +489,11 @@ class CompilerInterfaceTests(unittest.TestCase):
 # Runtime: fixtures
 # ---------------------------------------------------------------------------
 
-# Runtime out-of-bounds accesses. The SPEC leaves their result undefined, so
-# spec_reference.py refuses these programs; the compiler nevertheless promises
-# (in the SPEC's technical sections) that every target stops the program with
-# status 1 rather than touching memory outside program storage. Each access
+# Runtime out-of-bounds accesses. The SPEC's "Memory Bounds" section requires
+# every target to stop such a program with status 1 before touching memory
+# outside program storage, and spec_reference.py raises OutOfBounds for them.
+# Their final state is not observable, so they are checked here rather than as
+# fixtures with expected JSON. Each access
 # follows a label so that its address is unknown to the static checks. The
 # in-bounds programs sit right at the edges of storage and must run normally.
 # Every program first fills R9-R15 (the native spill slots) and Rc, which sit
@@ -758,7 +777,9 @@ def generate_programs(seed, count):
         text = generate_program(rng)
         try:
             expected = spec_reference.run_source(text, step_limit=10_000)
-        except spec_reference.UndefinedBehavior:
+        except (spec_reference.UndefinedBehavior, spec_reference.OutOfBounds):
+            # Out-of-bounds stops are covered by RUNTIME_BOUNDS_PROGRAMS; the
+            # random-program checks compare final state, which they lack.
             continue
         programs[f"p{len(programs):03d}"] = (text, expected)
     return programs
