@@ -1,5 +1,7 @@
 # Retargetable Assembly
 
+[![Tests](https://github.com/NamanJParikh/retargetable-assembler/actions/workflows/tests.yml/badge.svg)](https://github.com/NamanJParikh/retargetable-assembler/actions/workflows/tests.yml)
+
 SimpleASM is a small educational compiler for a register-based assembly-like
 language. It parses one program into a shared intermediate representation, then
 emits a runnable Python emulator or native Linux executables for x86-64 and
@@ -180,6 +182,14 @@ docker run --rm --platform linux/arm64 ubuntu:24.04 uname -m   # prints aarch64
 On an AArch64 Linux host you can also run a generated ARM executable directly,
 without Docker, for example `./hello-arm.out`, but the test suite itself still
 uses Docker.
+
+### Continuous integration
+
+The [Tests workflow](.github/workflows/tests.yml) runs both suites on every push
+to `main` and on every pull request. It builds the compiler with both `clang++`
+and `g++`, registers QEMU so the x86-64 GitHub runner can also start `linux/arm64`
+containers, and fails if any native runtime test is skipped, so a green run means
+the Python, x86, and ARM backends were all exercised.
 
 More details about fixtures, snapshots, and test behavior are in
 [`SimpleASM/test-scripts/README.md`](SimpleASM/test-scripts/README.md).
