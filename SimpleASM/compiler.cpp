@@ -139,9 +139,9 @@ static void requirePythonOperandCount(const Instruction& instruction, std::size_
 
 static Register pythonRegisterOperand(const Instruction& instruction, std::size_t index) {
     const auto* reg = std::get_if<Register>(&pythonOperandAt(instruction, index));
-    if (!reg) {
+    if (!reg || *reg == Register::Rc) {
         throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
-                                    std::to_string(index + 1) + " must be a register");
+                                    std::to_string(index + 1) + " must be a general register");
     }
     return *reg;
 }
@@ -175,6 +175,9 @@ static std::string pythonAddressExpression(const Instruction& instruction, std::
         }
         expression << pythonStringLiteral(*address->label) << ", None";
     } else {
+        if (*address->baseRegister == Register::Rc) {
+            throw std::invalid_argument("Invalid SimpleASM address base register");
+        }
         expression << "None, " << static_cast<int>(*address->baseRegister);
     }
     expression << ", " << address->displacement << ", registers, data_labels)";
@@ -564,6 +567,12 @@ static void write64(std::vector<uint8_t>& output, std::size_t offset, uint64_t v
     }
 }
 
+// Written to standard error by native executables when a runtime memory or
+// text access falls outside program storage, just before they exit with
+// status 1. The Python emitter raises IndexError for the same accesses.
+static constexpr char NativeBoundsMessage[] = "SimpleASM memory access out of bounds\n";
+static constexpr std::size_t NativeBoundsMessageLength = sizeof(NativeBoundsMessage) - 1;
+
 static std::size_t alignTo(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
@@ -648,9 +657,11 @@ class X86CodeGenerator {
         std::map<std::string, std::size_t> codeLabels_;
         std::vector<RipFixup> ripFixups_;
         std::vector<BranchFixup> branchFixups_;
+        std::vector<std::size_t> boundsTrapFixups_;
         std::size_t conditionOffset_ = 0;
         std::size_t programDataSize_ = 0;
         std::size_t stateSnapshotOffset_ = 0;
+        std::size_t boundsMessageOffset_ = 0;
         static constexpr std::size_t CodeFileOffset = 0x1000;
         static constexpr uint64_t ImageBase = 0x400000;
         static constexpr std::size_t StateSnapshotHeaderSize = 16 + GuestRegisterCount * 8 + 8;
@@ -977,53 +988,86 @@ class X86CodeGenerator {
             if (size < 1 || size > 8) {
                 throw std::invalid_argument("ST size must be between 1 and 8 bytes");
             }
+            emitMemInstruction({0x8D}, 6, destination, true); // lea rsi, [destination]
+            emitBoundsCheck(static_cast<uint64_t>(size));
             emitLoadGuestRegister(sourceRegister, 0); // Preserve the guest value in RAX.
-            int baseOverride = -1;
-            if (!destination.label &&
-                static_cast<int>(*destination.baseRegister) >= DirectGuestRegisterCount) {
-                emitLoadGuestRegister(static_cast<int>(*destination.baseRegister), SpillAddressRegister);
-                baseOverride = SpillAddressRegister;
-            }
             for (int64_t byte = 0; byte < size; ++byte) {
-                Address byteAddress = destination;
-                if (byte > 0 && byteAddress.displacement > INT64_MAX - byte) {
-                    throw std::invalid_argument("Address displacement overflow");
-                }
-                byteAddress.displacement += byte;
-                const int base = byteAddress.label ? 0 : (baseOverride >= 0 ? baseOverride :
-                    registerCodeForGuest(*byteAddress.baseRegister));
-                emitRex(code_, false, 0, 0, base, true);
-                append8(code_, 0x88);
-                emitAddressModRM(0, byteAddress, 0, baseOverride);
+                // mov byte ptr [rsi + byte], al
+                emitNativeBaseMemInstruction({0x88}, 0, 6, static_cast<int32_t>(byte), false);
                 if (byte + 1 < size) {
                     emitGroupImmediateRegister(0xC1, 5, 0, 8);
                 }
             }
         }
 
+        // Expects the effective address in RSI. Jumps to the shared bounds trap
+        // unless [RSI, RSI + size) lies inside program storage, so that no
+        // access reaches the register spill slots or condition state placed
+        // after storage. Clobbers RDI and RDX; leaves RDX holding the storage
+        // offset of RSI when the access is in bounds.
+        void emitBoundsCheck(uint64_t size) {
+            if (size > programDataSize_) {
+                append8(code_, 0xE9); // jmp bounds trap
+                boundsTrapFixups_.push_back(code_.size());
+                append32(code_, 0);
+                return;
+            }
+            emitRipRelativeAddress(7, 0);   // lea rdi, [program storage]
+            emitRegReg(0x89, 6, 2);         // mov rdx, rsi
+            emitRegReg(0x29, 7, 2);         // sub rdx, rdi
+            emitRegImmediate(7, programDataSize_ - size); // mov rdi, last valid offset
+            emitRegReg(0x39, 7, 2);         // cmp rdx, rdi
+            boundsTrapFixups_.push_back(emitConditionalPlaceholder(0x07)); // ja bounds trap
+        }
+
+        void emitBoundsTrap() {
+            if (boundsTrapFixups_.empty()) {
+                return;
+            }
+            const std::size_t trap = code_.size();
+            for (const std::size_t field : boundsTrapFixups_) {
+                patchLocalBranch(field, trap, "Bounds trap branch");
+            }
+            append8(code_, 0xBF);
+            append32(code_, 2); // stderr
+            emitRipRelativeAddress(6, boundsMessageOffset_);
+            append8(code_, 0xBA);
+            append32(code_, static_cast<uint32_t>(NativeBoundsMessageLength));
+            append8(code_, 0xB8);
+            append32(code_, 1); // write syscall
+            append8(code_, 0x0F);
+            append8(code_, 0x05);
+            append8(code_, 0xBF);
+            append32(code_, 1); // exit status
+            append8(code_, 0xB8);
+            append32(code_, 60); // exit syscall
+            append8(code_, 0x0F);
+            append8(code_, 0x05);
+        }
+
         void emitTextWrite(const Instruction& instruction) {
             const Address& source = address(instruction, 0);
             emitMemInstruction({0x8D}, 6, source, true); // lea rsi, [source]
-            append8(code_, 0x48);
-            append8(code_, 0x89);
-            append8(code_, 0xF7); // mov rdi, rsi; scan without losing the start pointer.
+            emitBoundsCheck(1);
+            // Scan for the terminator, but never past the end of storage.
+            emitRegImmediate(1, programDataSize_); // mov rcx, storage size
+            emitRegReg(0x29, 2, 1);                // sub rcx, rdx: bytes remaining
             append8(code_, 0x31);
             append8(code_, 0xD2); // xor edx, edx
             const std::size_t scan = code_.size();
-            emitRex(code_, false, 7, 0, 7, true);
-            append8(code_, 0x80); // cmp byte ptr [rdi], 0
-            append8(code_, 0xBF); // [rdi + disp32]
-            append32(code_, 0);
-            append8(code_, 0);
+            emitRegReg(0x39, 1, 2); // cmp rdx, rcx
+            const std::size_t endOfStorageField = emitConditionalPlaceholder(0x04); // je
+            append8(code_, 0x80);
+            append8(code_, 0x3C);
+            append8(code_, 0x16);
+            append8(code_, 0x00); // cmp byte ptr [rsi + rdx], 0
             const std::size_t doneScanField = emitConditionalPlaceholder(0x04); // je
-            append8(code_, 0x48);
-            append8(code_, 0xFF);
-            append8(code_, 0xC7); // inc rdi
             append8(code_, 0x48);
             append8(code_, 0xFF);
             append8(code_, 0xC2); // inc rdx
             emitLocalBranch(0xFF, scan);
             const std::size_t afterScan = code_.size();
+            patchLocalBranch(endOfStorageField, afterScan, "WRTE storage-end exit");
             patchLocalBranch(doneScanField, afterScan, "WRTE scan exit");
 
             const std::size_t writeLoop = code_.size();
@@ -1216,6 +1260,7 @@ class X86CodeGenerator {
                     // Resolve the address before clearing the destination; the
                     // destination may also be the address's base register.
                     emitMemInstruction({0x8D}, 6, source, true); // lea rsi, [source]
+                    emitBoundsCheck(static_cast<uint64_t>(size));
                     emitRegReg(0x31, 1, 1);
                     for (int64_t byte = 0; byte < size; ++byte) {
                         emitNativeBaseMemInstruction({0x0F, 0xB6}, 0, 6,
@@ -1433,6 +1478,9 @@ class X86CodeGenerator {
                 append64(data_, static_cast<uint64_t>(programDataSize_));
                 data_.resize(data_.size() + GuestRegisterCount * 8 + 8, 0);
             }
+            boundsMessageOffset_ = data_.size();
+            data_.insert(data_.end(), NativeBoundsMessage,
+                         NativeBoundsMessage + NativeBoundsMessageLength);
         }
 
         void rejectStaticallyInvalidOperations() const {
@@ -1456,6 +1504,7 @@ class X86CodeGenerator {
             }
             // Reaching the end of .CODE is equivalent to EXIT with the current R0.
             emitExit();
+            emitBoundsTrap();
         }
 
         void resolveFixups(std::size_t dataFileOffset) {
@@ -1538,9 +1587,11 @@ class ARMCodeGenerator {
         std::map<std::string, std::size_t> codeLabels_;
         std::vector<AddressFixup> addressFixups_;
         std::vector<BranchFixup> branchFixups_;
+        std::vector<std::size_t> boundsTrapBranches_;
         std::size_t programDataSize_ = 0;
         std::size_t conditionOffset_ = 0;
         std::size_t snapshotOffset_ = 0;
+        std::size_t boundsMessageOffset_ = 0;
 
         static const Operand& operandAt(const Instruction& instruction, std::size_t index) {
             if (index >= instruction.operands.size()) {
@@ -1852,6 +1903,7 @@ class ARMCodeGenerator {
             }
 
             emitAddress(destination, AddressRegister);
+            emitBoundsCheck(static_cast<uint64_t>(size));
             emitLoadGuestRegister(sourceRegister, 9);
             for (int64_t byte = 0; byte < size; ++byte) {
                 emitStoreByte(9, AddressRegister, static_cast<uint16_t>(byte));
@@ -1861,13 +1913,55 @@ class ARMCodeGenerator {
             }
         }
 
+        // Expects the effective address in X16. Branches to the shared bounds
+        // trap unless [X16, X16 + size) lies inside program storage, so that no
+        // access reaches the register spill slots or condition state placed
+        // after storage. Clobbers X13 and X17; leaves X12 holding the storage
+        // offset of X16 when the access is in bounds.
+        void emitBoundsCheck(uint64_t size) {
+            if (size > programDataSize_) {
+                boundsTrapBranches_.push_back(emitLocalBranchPlaceholder(-1)); // b bounds trap
+                return;
+            }
+            emitDataAddress(ScratchRegister, 0);              // x17 = program storage
+            emitSubtract(12, AddressRegister, ScratchRegister); // x12 = storage offset
+            emitLoadImmediate(13, programDataSize_ - size);   // x13 = last valid offset
+            emitCompare(12, 13);
+            emit(0x54000000U | (2U << 5) | 9U);               // b.ls past the trap branch
+            boundsTrapBranches_.push_back(emitLocalBranchPlaceholder(-1)); // b bounds trap
+        }
+
+        void emitBoundsTrap() {
+            if (boundsTrapBranches_.empty()) {
+                return;
+            }
+            const std::size_t trap = code_.size();
+            for (const std::size_t branch : boundsTrapBranches_) {
+                patchLocalBranch(branch, trap, -1, "ARM bounds trap branch");
+            }
+            emitLoadImmediate(0, 2); // stderr
+            emitDataAddress(1, static_cast<int64_t>(boundsMessageOffset_));
+            emitLoadImmediate(2, NativeBoundsMessageLength);
+            emitLoadImmediate(8, 64); // Linux AArch64 write
+            emit(0xD4000001U);
+            emitLoadImmediate(0, 1); // exit status
+            emitLoadImmediate(8, 93); // Linux AArch64 exit
+            emit(0xD4000001U);
+        }
+
         void emitTextWrite(const Instruction& instruction) {
             emitAddress(address(instruction, 0), AddressRegister);
+            emitBoundsCheck(1);
+            // Scan for the terminator, but never past the end of storage.
+            emitLoadImmediate(13, programDataSize_);
+            emitSubtract(13, 13, 12); // x13 = bytes remaining in storage
             emitMove(9, AddressRegister);
             emitMove(10, AddressRegister);
             emitLoadImmediate(11, 0);
 
             const std::size_t scanLoop = code_.size();
+            emitCompare(11, 13);
+            const std::size_t storageEnd = emitLocalBranchPlaceholder(0);
             emitLoadByte(12, 10, 0);
             emitCompareWordImmediateZero(12);
             const std::size_t scanDone = emitLocalBranchPlaceholder(0);
@@ -1896,6 +1990,7 @@ class ARMCodeGenerator {
             const std::size_t notInterrupted = emitLocalBranchPlaceholder(1);
             const std::size_t retry = emitLocalBranchPlaceholder(-1);
             const std::size_t done = code_.size();
+            patchLocalBranch(storageEnd, writeLoop, 0, "ARM WRTE storage-end exit");
             patchLocalBranch(scanDone, writeLoop, 0, "ARM WRTE scan exit");
             patchLocalBranch(zeroWrite, done, 0, "ARM WRTE zero-write branch");
             patchLocalBranch(errorBranch, errorHandling, 11, "ARM WRTE error branch");
@@ -2025,6 +2120,7 @@ class ARMCodeGenerator {
                                                     " size must be between 1 and 8 bytes");
                     }
                     emitAddress(source, AddressRegister);
+                    emitBoundsCheck(static_cast<uint64_t>(size));
                     emitLoadImmediate(9, 0);
                     for (int64_t byte = 0; byte < size; ++byte) {
                         emitLoadByte(10, AddressRegister, static_cast<uint16_t>(byte));
@@ -2190,6 +2286,9 @@ class ARMCodeGenerator {
                 append64(data_, static_cast<uint64_t>(programDataSize_));
                 data_.resize(data_.size() + GuestRegisterCount * 8 + 8, 0);
             }
+            boundsMessageOffset_ = data_.size();
+            data_.insert(data_.end(), NativeBoundsMessage,
+                         NativeBoundsMessage + NativeBoundsMessageLength);
         }
 
         void rejectStaticallyInvalidOperations() const {
@@ -2211,6 +2310,7 @@ class ARMCodeGenerator {
                 emitInstruction(instruction);
             }
             emitExit();
+            emitBoundsTrap();
         }
 
         void resolveFixups(std::size_t dataFileOffset) {
@@ -2347,11 +2447,8 @@ class PythonEmitter final : public Emitter {
                       "        return data_labels[label] + displacement\n"
                       "    return registers[base_register] + displacement\n\n"
                       "def ensure_memory_range(memory, address, size):\n"
-                      "    if address < 0 or size < 0:\n"
-                      "        raise IndexError('SimpleASM memory access out of bounds')\n"
-                      "    end = address + size\n"
-                      "    if end > len(memory):\n"
-                      "        memory.extend(bytes(end - len(memory)))\n\n"
+                      "    if address < 0 or size < 0 or address + size > len(memory):\n"
+                      "        raise IndexError('SimpleASM memory access out of bounds')\n\n"
                       "def read_memory(memory, address, size, signed=False):\n"
                       "    ensure_memory_range(memory, address, size)\n"
                       "    return int.from_bytes(memory[address:address + size], 'little', signed=signed)\n\n"
@@ -2360,9 +2457,8 @@ class PythonEmitter final : public Emitter {
                       "    mask = (1 << (size * 8)) - 1\n"
                       "    memory[address:address + size] = (value & mask).to_bytes(size, 'little')\n\n"
                       "def write_text(memory, address):\n"
-                      "    if address < 0:\n"
+                      "    if address < 0 or address >= len(memory):\n"
                       "        raise IndexError('SimpleASM text address out of bounds')\n"
-                      "    ensure_memory_range(memory, address, 1)\n"
                       "    end = memory.find(b'\\0', address)\n"
                       "    if end < 0:\n"
                       "        end = len(memory)\n"

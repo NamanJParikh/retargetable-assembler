@@ -17,7 +17,8 @@ instructions, executable formats, and testing techniques.
 - A Python emitter that produces a readable, runnable emulator and reports the
   final guest registers and storage.
 - Conservative compile-time rejection of statically provable out-of-bounds
-  memory/text accesses and division by a known zero divisor.
+  memory/text accesses and division by a known zero divisor, plus runtime
+  bounds checks that stop a program before any access outside its storage.
 
 The supported emitters are `python`, `x86`, and `arm`.
 

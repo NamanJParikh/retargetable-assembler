@@ -61,11 +61,16 @@ prints the program and its seed.
 
 Compiler checks cover default output paths, state-snapshot options, statically
 invalid accesses and division by zero, invalid memory widths and shift
-amounts, invalid condition codes, and register restrictions. Two tests are
-marked `expectedFailure` because they document known compiler bugs: the Python
-emitter accepts `Rc` as a general register, and native runtime stores past the
-end of storage overwrite spilled registers and `Rc`. Remove the decorator when
-the bug is fixed.
+amounts, invalid condition codes, and register restrictions, including `Rc`
+used as a general register or address base on every target.
+
+The runtime bounds tests run loads, stores, and `WRTE` just past either end of
+storage, and accesses right at its edges, on all three targets. The SPEC
+leaves out-of-bounds results undefined, so these tests check the compiler's
+documented runtime bounds checks (see "Runtime Bounds Checks" in the SPEC's
+technical sections) rather than the language: an out-of-bounds access must
+stop the program with status 1, and an in-bounds access at the edge must leave
+the spilled registers R9-R15 and `Rc` untouched.
 
 Python runtime tests always run. Docker is required to execute generated ELF
 files; x86 tests use `linux/amd64` and ARM tests use `linux/arm64`, and each

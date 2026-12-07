@@ -195,6 +195,45 @@ machine registers and spill the rest to zero-filled data, so zeroing the
 machine-register ones as well makes the two kinds of register
 indistinguishable. Programs and tests must not rely on this.
 
+### Native Memory Layout
+
+Both native emitters write a static ELF64 executable with two load segments.
+The first, mapped read/execute at virtual address `0x400000`, holds the ELF
+headers and the machine code, which starts at file offset `0x1000`. The
+second, mapped read/write, starts at the first page boundary after the code
+and holds, in order:
+
+1. Program storage: the `.DATA` entries and code-section `DEF` entries, at
+   offset 0.
+2. Spill slots for the guest registers that have no machine register, eight
+   bytes each: R9-R15 on x86-64 and R10-R15 on AArch64.
+3. `Rc`, in its own eight-byte slot.
+4. Internal data that programs never address: the state-snapshot buffer (only
+   with `--x86-state-fd` or `--arm-state-fd`) and the out-of-bounds error
+   message.
+
+Placing storage first means a data label's storage offset is also its offset
+from the start of the writable segment, so a label's address is simply the
+segment's address plus that offset, with nothing in between to skip. The
+Python emitter uses the same offsets as its addresses, and the tests describe
+an address as `data+N` for every target. The page below storage is code or
+unmapped, and the register slots follow storage, so only an access outside
+storage could reach them; the runtime bounds checks below stop every such
+access.
+
+### Runtime Bounds Checks
+
+The language leaves runtime out-of-bounds accesses undefined, but every
+emitter checks each `LMU`, `LMS`, and `ST` access, and the start address of
+each `WRTE`, against program storage before performing it. An access that
+falls outside storage stops the program with exit status 1 before any byte is
+read or written, so it can never reach the native emitters' register spill
+slots or condition state, which live just after storage. The native targets
+write `SimpleASM memory access out of bounds` to standard error and skip the
+state snapshot; the Python emulator raises `IndexError`. `WRTE` stops at the
+end of storage if the text has no zero terminator before it. Programs and
+tests based on the SPEC must not rely on this.
+
 ### Python Emitter
 
 The Python target emits runnable Python code for each SimpleASM instruction.
@@ -230,7 +269,8 @@ materialized in R11.
 The emitter does not use native RSP as a guest register because it is the
 process stack pointer. RAX, RCX, RDX, RSI, and RDI are reserved as operation
 scratch and syscall argument/result registers; division specifically uses RAX
-and RDX, and memory and text operations use RSI and RDI. Native RCX and R11 are
+and RDX, memory and text operations use RSI and RDI, and runtime bounds checks
+use RDX and RDI (plus RCX for `WRTE`). Native RCX and R11 are
 also clobbered by the Linux `SYSCALL` instruction; R11 is used only as
 short-lived address scratch, never to hold a guest value across a syscall.
 Runtime condition state is stored separately from x86 flags so that `Rc`

@@ -456,11 +456,7 @@ class CompilerInterfaceTests(unittest.TestCase):
         }
         self.assert_all_emitters_reject(cases, targets=("x86", "arm"))
 
-    # Known compiler bug: the Python emitter accepts Rc as a general register in
-    # LR, CMP and as an address base, while x86 and ARM reject the same
-    # programs. The SPEC only allows R0-R15 as Rx/Ry operands. Remove the
-    # decorator once all emitters agree.
-    @unittest.expectedFailure
+    # The SPEC only allows R0-R15 as Rx/Ry operands and address bases.
     def test_all_emitters_reject_condition_register_operands(self):
         cases = {
             "LR source": (".CODE\nLR R0, Rc\nEXIT\n", "register"),
@@ -475,6 +471,45 @@ class CompilerInterfaceTests(unittest.TestCase):
 # Runtime: fixtures
 # ---------------------------------------------------------------------------
 
+# Runtime out-of-bounds accesses. The SPEC leaves their result undefined, so
+# spec_reference.py refuses these programs; the compiler nevertheless promises
+# (in the SPEC's technical sections) that every target stops the program with
+# status 1 rather than touching memory outside program storage. Each access
+# follows a label so that its address is unknown to the static checks. The
+# in-bounds programs sit right at the edges of storage and must run normally.
+# Every program first fills R9-R15 (the native spill slots) and Rc, which sit
+# just after storage on both native targets, so a stray access that reached
+# them would show up as a changed register.
+NATIVE_BOUNDS_MESSAGE = "SimpleASM memory access out of bounds\n"
+_BOUNDS_PROLOGUE = (
+    ".DATA\nCELL x4141414141414141\n.CODE\n"
+    "LI R9, d5\nLI R10, d6\nLI R11, d7\nLI R12, d8\nLI R13, d9\n"
+    "LI R14, d10\nLI R15, d11\nLI R1, d1\nLI R2, d2\nCMP R1, R2\n"
+    "LA R3, CELL\nLI R4, d-1\n"
+)
+RUNTIME_BOUNDS_PROGRAMS = {
+    # name: (source, stops with an out-of-bounds error)
+    "store_past_end_loop": (
+        _BOUNDS_PROLOGUE + "LI R5, d0\n"
+        "LOOP ADDI R3, d8\nST R4, [R3], d8\nADDI R5, d1\n"
+        "LI R6, d12\nCMP R5, R6\nBRC LOOP, 01\n"
+        "LI R1, d1\nLI R2, d2\nCMP R1, R2\nEXIT\n",
+        True,
+    ),
+    "store_straddles_end": (_BOUNDS_PROLOGUE + "L ST R4, [R3 + d4], d8\nEXIT\n", True),
+    "store_one_byte_past_end": (_BOUNDS_PROLOGUE + "L ST R4, [R3 + d8], d1\nEXIT\n", True),
+    "store_before_start": (_BOUNDS_PROLOGUE + "L ST R4, [R3 - d1], d1\nEXIT\n", True),
+    "load_past_end": (_BOUNDS_PROLOGUE + "L LMU R6, [R3 + d1], d8\nEXIT\n", True),
+    "signed_load_before_start": (_BOUNDS_PROLOGUE + "L LMS R6, [R3 - d8], d8\nEXIT\n", True),
+    "text_past_end": (_BOUNDS_PROLOGUE + "L WRTE [R3 + d8]\nEXIT\n", True),
+    "store_last_byte": (_BOUNDS_PROLOGUE + "L ST R4, [R3 + d7], d1\nEXIT\n", False),
+    "load_whole_storage": (_BOUNDS_PROLOGUE + "L LMU R6, [R3], d8\nEXIT\n", False),
+    # The text has no terminator inside storage, so output stops at its end.
+    "text_runs_to_end": (_BOUNDS_PROLOGUE + "L WRTE [R3 + d2]\nEXIT\n", False),
+}
+RUNTIME_BOUNDS_STDOUT = {"text_runs_to_end": "AAAAAA"}
+
+
 class PythonRuntimeTests(StateAssertions, unittest.TestCase):
     def test_runtime_fixtures(self):
         for source in runtime_fixtures():
@@ -484,6 +519,33 @@ class PythonRuntimeTests(StateAssertions, unittest.TestCase):
                 compiled = compile_program("python", source, script)
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
                 self.assert_python_matches(label, script, load_expected(source))
+
+
+    def test_runtime_out_of_bounds_accesses_stop_the_program(self):
+        for name, (text, trapped) in RUNTIME_BOUNDS_PROGRAMS.items():
+            with self.subTest(program=name), tempfile.TemporaryDirectory() as temp_dir:
+                source = Path(temp_dir) / f"{name}.sasm"
+                source.write_text(text)
+                script = Path(temp_dir) / f"{name}.py"
+                compiled = compile_program("python", source, script)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                result = run_python(script)
+                if trapped:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertRegex(
+                        result.stderr.strip().splitlines()[-1],
+                        r"^IndexError: SimpleASM (memory access|text address) out of bounds$",
+                    )
+                    self.assertNotIn("Return code (R0)", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    stdout, _, registers, rc, _ = read_python_state(result.stdout)
+                    self.assertEqual(stdout, RUNTIME_BOUNDS_STDOUT.get(name, ""))
+                    self.assertEqual(
+                        [registers[f"R{index}"] for index in range(9, 16)],
+                        [5, 6, 7, 8, 9, 10, 11],
+                    )
+                    self.assertEqual(rc, 1)
 
 
 class NativeRuntimeMixin(StateAssertions):
@@ -534,34 +596,36 @@ class NativeRuntimeMixin(StateAssertions):
                         work_dir / f"{name}.exe", outcomes[name], expected,
                     )
 
-    # Known compiler bug: a store past the end of declared storage silently
-    # overwrites the native emitters' internal spill slots and condition state,
-    # changing guest registers that the program never wrote. The SPEC leaves
-    # runtime out-of-bounds accesses unspecified, but no access should change a
-    # register. Remove the decorator once runtime stores are bounds-checked or
-    # internal state is moved out of reach.
-    @unittest.expectedFailure
-    def test_runtime_out_of_bounds_store_preserves_registers(self):
-        source_text = (
-            ".DATA\nCELL d0\n.CODE\n"
-            "LI R9, d5\nLI R10, d6\nLI R11, d7\nLI R12, d8\nLI R13, d9\n"
-            "LI R14, d10\nLI R15, d11\nLI R1, d1\nLI R2, d2\nCMP R1, R2\n"
-            "LA R3, CELL\nLI R4, d-1\nLI R5, d0\n"
-            "LOOP ADDI R3, d8\nST R4, [R3], d8\nADDI R5, d1\n"
-            "LI R6, d12\nCMP R5, R6\nBRC LOOP, 01\n"
-            "LI R1, d1\nLI R2, d2\nCMP R1, R2\nEXIT\n"
-        )
-        with tempfile.TemporaryDirectory(prefix=f"simpleasm-{self.target}-oob-") as temp_dir:
+    def test_runtime_out_of_bounds_accesses_stop_the_program(self):
+        programs = {
+            name: (text, trapped)
+            for name, (text, trapped) in RUNTIME_BOUNDS_PROGRAMS.items()
+        }
+        with tempfile.TemporaryDirectory(prefix=f"simpleasm-{self.target}-bounds-") as temp_dir:
             work_dir = Path(temp_dir)
-            source = work_dir / "oob.sasm"
-            source.write_text(source_text)
-            compiled = compile_program(self.target, source, work_dir / "oob.exe", state_snapshot=True)
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            status, _, _, snapshot = run_native_batch(self.target, work_dir, ["oob"])["oob"]
-            self.assertEqual(status, 0)
-            registers, rc, _ = read_snapshot(snapshot)
-            self.assertEqual(list(registers[9:16]), [5, 6, 7, 8, 9, 10, 11])
-            self.assertEqual(rc, 1)
+            for name, (text, _) in programs.items():
+                source = work_dir / f"{name}.sasm"
+                source.write_text(text)
+                compiled = compile_program(
+                    self.target, source, work_dir / f"{name}.exe", state_snapshot=True
+                )
+                self.assertEqual(compiled.returncode, 0, f"{name}: {compiled.stderr}")
+            outcomes = run_native_batch(self.target, work_dir, list(programs))
+            for name, (_, trapped) in programs.items():
+                status, stdout, stderr, snapshot = outcomes[name]
+                with self.subTest(program=name):
+                    if trapped:
+                        self.assertEqual(status, 1)
+                        self.assertEqual(stderr, NATIVE_BOUNDS_MESSAGE)
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(snapshot.read_bytes(), b"")
+                    else:
+                        self.assertEqual(status, 0, stderr)
+                        self.assertEqual(stderr, "")
+                        self.assertEqual(stdout, RUNTIME_BOUNDS_STDOUT.get(name, ""))
+                        registers, rc, _ = read_snapshot(snapshot)
+                        self.assertEqual(list(registers[9:16]), [5, 6, 7, 8, 9, 10, 11])
+                        self.assertEqual(rc, 1)
 
 
 class X86RuntimeTests(NativeRuntimeMixin, unittest.TestCase):
