@@ -127,15 +127,18 @@ slots are excluded from guest storage snapshots.
 ### Python as a differential reference
 
 The Python emitter implements the same 64-bit register and memory model in
-generated, inspectable Python code. The emitter test suite runs shared
-SimpleASM fixtures through Python, x86, and ARM. For every native run it
-compares standard output, standard error, and exit status, and it also reads
-the executable's final-state snapshot (`--x86-state-fd` / `--arm-state-fd`) to
-compare all sixteen registers, the condition register, and declared storage
-against the Python emulator and the fixture's expected JSON. Register values
-that point into the native data segment are compared as byte offsets, since
-Python addresses storage from zero. This provides a portable reference for
-validating native backends, including register spilling and memory behavior.
+generated, inspectable Python code. The emitter test suite runs SimpleASM
+fixtures through Python, x86, and ARM and checks each one directly against the
+fixture's expected JSON: exit status, standard output and error, every
+register the program defines, the condition register, and the complete
+storage. Native runs read these from the executable's final-state snapshot
+(`--x86-state-fd` / `--arm-state-fd`). A register holding a data address is
+written as `data+N`, which Python holds as `N` and the native targets as the
+data segment's address plus `N`. The expected JSON is itself checked against
+`spec_reference.py`, a small interpreter written only from the SPEC, which
+also drives seeded random-program tests. This provides a portable reference
+for validating native backends, including register spilling and memory
+behavior.
 
 ## Tests
 
@@ -148,7 +151,7 @@ python3 SimpleASM/test-scripts/test_emitters.py
 
 The emitter suite uses Docker to run the native Linux executables (`linux/amd64`
 for x86 and `linux/arm64` for ARM); Docker is not required for the parser
-suite. If Docker is missing, or cannot start containers for one platform, the
+suite or for the Python emitter's runtime tests. If Docker is missing, or cannot start containers for one platform, the
 affected native runtime tests are skipped and listed at the end of the run
 rather than failing, so check that summary before treating a run as complete.
 

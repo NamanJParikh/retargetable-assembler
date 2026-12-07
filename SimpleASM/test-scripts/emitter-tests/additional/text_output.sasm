@@ -1,0 +1,25 @@
+* SPEC: WRTE writes text up to (not including) the terminating zero byte.
+* Spaces inside t'...' are preserved, an empty string writes nothing, commas
+* are allowed inside text, writing from the middle of a string writes its
+* tail, and storing a zero byte into a string truncates later writes.
+.DATA
+SPACED  t'  two  spaces  '
+EMPTY   t''
+COMMA   t'a, b'
+NL      d10
+WORD    t'truncate'
+.CODE
+        WRTE    SPACED
+        WRTE    EMPTY
+        WRTE    COMMA
+        WRTE    NL
+        WRTE    COMMA + d3
+        WRTE    NL
+        LI      R1, d0
+        ST      R1, WORD + d5, d1
+        WRTE    WORD
+        LA      R2, WORD
+        WRTE    [R2 + d2]
+        WRTE    NL
+        LI      R0, d0
+        EXIT

@@ -1,0 +1,6 @@
+* SPEC: the program status is the low byte of R0. R0 = -1 gives status 255,
+* and instructions after EXIT never run.
+.CODE
+        LI      R0, d-1
+        EXIT
+        LI      R0, d7

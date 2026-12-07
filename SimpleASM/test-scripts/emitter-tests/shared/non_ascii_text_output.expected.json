@@ -1,8 +1,6 @@
 {
-  "exit_status": 0,
-  "stdout": "é",
+  "stdout": "\u00e9",
   "stderr": "",
   "registers": {},
-  "rc": 0,
   "storage_hex": "c3a900"
 }

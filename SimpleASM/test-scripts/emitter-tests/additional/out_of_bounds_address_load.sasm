@@ -1,0 +1,7 @@
+* A load through an LA-derived base that is statically past the end of storage.
+.DATA
+CELL    d0
+.CODE
+        LA      R1, CELL
+        LMU     R0, [R1 + d8], d1
+        EXIT

@@ -16,10 +16,10 @@ OUT8 d0
       LMS R14, DWORD_NEG, d4
       LMU R15, WIDE_NEG, d8
       LMS R8, WIDE_NEG, d8
-      LI R9, d1234605616436508552
-      ST R9, OUT1, d1
-      ST R9, OUT2, d2
-      ST R9, OUT4, d4
-      ST R9, OUT8, d8
+      LI R1, d1234605616436508552
+      ST R1, OUT1, d1
+      ST R1, OUT2, d2
+      ST R1, OUT4, d4
+      ST R1, OUT8, d8
       LI R0, d42
       EXIT

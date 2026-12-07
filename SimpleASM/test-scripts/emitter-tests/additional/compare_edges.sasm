@@ -1,0 +1,56 @@
+* SPEC: CMP compares unsigned, CMPS compares signed; Rc is 00 (equal), 01
+* (less) or 10 (greater). Each result is recorded with a branch so a wrong
+* code is visible in R1-R8. Rc keeps its value across instructions that are
+* not comparisons.
+.CODE
+        LI      R9, d-1
+        LI      R10, d1
+        CMP     R9, R10
+        BRC     C1, 10
+        BRU     FAIL
+C1      LI      R1, d1
+        CMPS    R9, R10
+        BRC     C2, 01
+        BRU     FAIL
+C2      LI      R2, d1
+        CMP     R10, R9
+        BRC     C3, 01
+        BRU     FAIL
+C3      LI      R3, d1
+        CMPS    R10, R9
+        BRC     C4, 10
+        BRU     FAIL
+C4      LI      R4, d1
+        LI      R11, d-5
+        LI      R12, d-5
+        CMPS    R11, R12
+        BRC     C5, 00
+        BRU     FAIL
+C5      LI      R5, d1
+        LI      R11, d-6
+        CMPS    R11, R12
+        BRC     C6, 01
+        BRU     FAIL
+C6      LI      R6, d1
+        CMP     R11, R12
+        BRC     C7, 01
+        BRU     FAIL
+C7      LI      R7, d1
+        LI      R13, x7FFFFFFFFFFFFFFF
+        LI      R14, d-9223372036854775808
+        CMPS    R13, R14
+        ADD     R13, R10
+        LI      R15, d0
+        BRC     C8, 10
+        BRU     FAIL
+C8      LI      R8, d1
+        CMP     R12, R12
+        BRC     FAIL, 01
+        BRC     FAIL, 10
+        BRC     FAIL, 11
+        CMP     R15, R14
+        BRC     FAIL, 11
+        LI      R0, d0
+        EXIT
+FAIL    LI      R0, d99
+        EXIT

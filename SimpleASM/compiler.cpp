@@ -389,6 +389,15 @@ static uint64_t addressWithDisplacement(uint64_t base, int64_t displacement) {
     return base + static_cast<uint64_t>(displacement);
 }
 
+// Rejects operations that would certainly fail when reached: division by a
+// divisor known to be zero, and memory or text accesses known to fall outside
+// program storage. Register values are tracked only along straight-line code;
+// every label and branch forgets them. Registers start unknown because
+// SimpleASM does not define their initial values. A register's numeric value
+// is known after LI; its address is known (as a storage offset) after LA of a
+// data label, or of a known address plus a displacement. Plain numbers are
+// never treated as addresses, because programs cannot specify addresses
+// explicitly.
 static void rejectStaticallyInvalidOperations(
     const Program& program,
     const std::map<std::string, std::size_t>& dataLabels,
@@ -396,20 +405,44 @@ static void rejectStaticallyInvalidOperations(
     std::size_t programDataSize,
     const std::string& emitterName) {
     constexpr std::size_t GuestRegisterCount = 16;
-    std::vector<std::optional<uint64_t>> knownRegisters(GuestRegisterCount, uint64_t{0});
-    bool firstInstruction = true;
+    std::vector<std::optional<uint64_t>> knownNumbers(GuestRegisterCount);
+    std::vector<std::optional<uint64_t>> knownAddresses(GuestRegisterCount);
+    const auto forgetAll = [&]() {
+        std::fill(knownNumbers.begin(), knownNumbers.end(), std::nullopt);
+        std::fill(knownAddresses.begin(), knownAddresses.end(), std::nullopt);
+    };
+    const auto generalRegister = [](const Operand& operand) -> std::optional<std::size_t> {
+        const auto* reg = std::get_if<Register>(&operand);
+        if (!reg || *reg == Register::Rc) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(*reg);
+    };
+    const auto knownAddressOf = [&](const Address& address) -> std::optional<uint64_t> {
+        std::optional<uint64_t> base;
+        if (address.label) {
+            const auto label = dataLabels.find(*address.label);
+            if (label != dataLabels.end()) {
+                base = static_cast<uint64_t>(label->second);
+            }
+        } else if (address.baseRegister && *address.baseRegister != Register::Rc) {
+            base = knownAddresses[static_cast<std::size_t>(*address.baseRegister)];
+        }
+        if (!base) {
+            return std::nullopt;
+        }
+        return addressWithDisplacement(*base, address.displacement);
+    };
 
     for (const auto& instruction : program.codeSection) {
-        if (instruction.label && !firstInstruction) {
-            std::fill(knownRegisters.begin(), knownRegisters.end(), std::nullopt);
+        if (instruction.label) {
+            forgetAll();
         }
-        firstInstruction = false;
 
         if ((instruction.opcode == Opcode::DIV || instruction.opcode == Opcode::DIVS) &&
             instruction.operands.size() == 2) {
-            const auto* divisor = std::get_if<Register>(&instruction.operands[1]);
-            if (divisor && *divisor != Register::Rc) {
-                const auto value = knownRegisters[static_cast<std::size_t>(*divisor)];
+            if (const auto divisor = generalRegister(instruction.operands[1])) {
+                const auto value = knownNumbers[*divisor];
                 if (value && *value == 0) {
                     throw std::invalid_argument(
                         emitterName + " division by zero is statically guaranteed");
@@ -422,102 +455,73 @@ static void rejectStaticallyInvalidOperations(
             !instruction.operands.empty()) {
             const std::size_t addressIndex =
                 instruction.opcode == Opcode::WRTE ? 0 : 1;
-            if (addressIndex < instruction.operands.size()) {
-                const auto* address =
-                    std::get_if<Address>(&instruction.operands[addressIndex]);
-                std::optional<uint64_t> base;
-                if (address && address->label) {
-                    const auto label = dataLabels.find(*address->label);
-                    if (label != dataLabels.end()) {
-                        base = static_cast<uint64_t>(label->second);
+            const auto* address = addressIndex < instruction.operands.size()
+                ? std::get_if<Address>(&instruction.operands[addressIndex])
+                : nullptr;
+            const auto offset = address ? knownAddressOf(*address) : std::nullopt;
+            if (offset) {
+                bool outOfBounds = false;
+                if (instruction.opcode == Opcode::WRTE) {
+                    outOfBounds = *offset >= programDataSize;
+                    if (!outOfBounds) {
+                        const auto first =
+                            data.begin() + static_cast<std::ptrdiff_t>(*offset);
+                        const auto end =
+                            data.begin() + static_cast<std::ptrdiff_t>(programDataSize);
+                        outOfBounds = std::find(first, end, uint8_t{0}) == end;
                     }
-                } else if (address && address->baseRegister &&
-                           static_cast<std::size_t>(*address->baseRegister) <
-                               GuestRegisterCount) {
-                    base = knownRegisters[
-                        static_cast<std::size_t>(*address->baseRegister)];
+                } else if (instruction.operands.size() > 2) {
+                    const auto* width =
+                        std::get_if<Immediate>(&instruction.operands[2]);
+                    if (width && width->type != Type::Text &&
+                        width->numericalValue >= 1 && width->numericalValue <= 8) {
+                        const uint64_t size =
+                            static_cast<uint64_t>(width->numericalValue);
+                        outOfBounds = *offset >= programDataSize ||
+                                      size > programDataSize - *offset;
+                    }
                 }
-
-                if (address && base) {
-                    const uint64_t offset =
-                        addressWithDisplacement(*base, address->displacement);
-                    bool outOfBounds = false;
-                    if (instruction.opcode == Opcode::WRTE) {
-                        outOfBounds = offset >= programDataSize;
-                        if (!outOfBounds) {
-                            const auto first =
-                                data.begin() + static_cast<std::ptrdiff_t>(offset);
-                            const auto end =
-                                data.begin() + static_cast<std::ptrdiff_t>(programDataSize);
-                            outOfBounds = std::find(first, end, uint8_t{0}) == end;
-                        }
-                    } else if (instruction.operands.size() > 2) {
-                        const auto* width =
-                            std::get_if<Immediate>(&instruction.operands[2]);
-                        if (width && width->type != Type::Text &&
-                            width->numericalValue >= 1 && width->numericalValue <= 8) {
-                            const uint64_t size =
-                                static_cast<uint64_t>(width->numericalValue);
-                            outOfBounds = offset >= programDataSize ||
-                                          size > programDataSize - offset;
-                        }
-                    }
-                    if (outOfBounds) {
-                        throw std::invalid_argument(
-                            emitterName + (instruction.opcode == Opcode::WRTE
-                                ? " text address is statically out of bounds"
-                                : " memory access is statically out of bounds"));
-                    }
+                if (outOfBounds) {
+                    throw std::invalid_argument(
+                        emitterName + (instruction.opcode == Opcode::WRTE
+                            ? " text address is statically out of bounds"
+                            : " memory access is statically out of bounds"));
                 }
             }
         }
 
         if (instruction.opcode == Opcode::BRU || instruction.opcode == Opcode::BRC) {
-            std::fill(knownRegisters.begin(), knownRegisters.end(), std::nullopt);
+            forgetAll();
             continue;
         }
 
         if (instruction.operands.empty()) {
             continue;
         }
-        const auto* destination = std::get_if<Register>(&instruction.operands[0]);
-        if (!destination || *destination == Register::Rc) {
+        const auto destination = generalRegister(instruction.operands[0]);
+        if (!destination || instruction.opcode == Opcode::ST ||
+            instruction.opcode == Opcode::CMP || instruction.opcode == Opcode::CMPS) {
             continue;
         }
-        const std::size_t index = static_cast<std::size_t>(*destination);
+        std::optional<uint64_t> number;
+        std::optional<uint64_t> addressValue;
         if (instruction.opcode == Opcode::LI && instruction.operands.size() == 2) {
             const auto* immediate = std::get_if<Immediate>(&instruction.operands[1]);
-            knownRegisters[index] =
-                immediate && immediate->type != Type::Text
-                    ? std::optional<uint64_t>(
-                          static_cast<uint64_t>(immediate->numericalValue))
-                    : std::nullopt;
-        } else {
-            switch (instruction.opcode) {
-                case Opcode::LR:
-                case Opcode::LA:
-                case Opcode::LMU:
-                case Opcode::LMS:
-                case Opcode::AND:
-                case Opcode::OR:
-                case Opcode::XOR:
-                case Opcode::LSH:
-                case Opcode::RSH:
-                case Opcode::RSHS:
-                case Opcode::ADD:
-                case Opcode::ADDI:
-                case Opcode::SUB:
-                case Opcode::SUBI:
-                case Opcode::MUL:
-                case Opcode::MULS:
-                case Opcode::DIV:
-                case Opcode::DIVS:
-                    knownRegisters[index] = std::nullopt;
-                    break;
-                default:
-                    break;
+            if (immediate && immediate->type != Type::Text) {
+                number = static_cast<uint64_t>(immediate->numericalValue);
+            }
+        } else if (instruction.opcode == Opcode::LA && instruction.operands.size() == 2) {
+            if (const auto* address = std::get_if<Address>(&instruction.operands[1])) {
+                addressValue = knownAddressOf(*address);
+            }
+        } else if (instruction.opcode == Opcode::LR && instruction.operands.size() == 2) {
+            if (const auto source = generalRegister(instruction.operands[1])) {
+                number = knownNumbers[*source];
+                addressValue = knownAddresses[*source];
             }
         }
+        knownNumbers[*destination] = number;
+        knownAddresses[*destination] = addressValue;
     }
 }
 
@@ -1437,9 +1441,9 @@ class X86CodeGenerator {
         }
 
         void buildCode() {
-            // ^ zeroing out the registers at the start may not be the best move
-            // ^ for more complex situations where multiple programs are being
-            // ^ chained together
+            // SimpleASM does not define initial register values. The emitter still
+            // zeroes the directly mapped registers so that they start the same way
+            // as the spilled registers, whose slots live in zero-filled data.
             for (int guest = 0; guest < DirectGuestRegisterCount; ++guest) {
                 const int native = nativeRegister(guest);
                 emitRegReg(0x31, native, native);
@@ -2194,6 +2198,9 @@ class ARMCodeGenerator {
         }
 
         void buildCode() {
+            // SimpleASM does not define initial register values. Zero the directly
+            // mapped registers so that they start the same way as the spilled
+            // registers, whose slots live in zero-filled data.
             for (int guest = 0; guest < DirectGuestRegisterCount; ++guest) {
                 emitMove(nativeRegister(guest), 31);
             }
@@ -2573,23 +2580,43 @@ class Parser {
             return immediate;
         }
 
+        // Numeric immediates name a 64-bit value. Unsigned values up to 2^64 - 1
+        // (for example xFFFFFFFFFFFFFFFF) are stored as their two's-complement bit
+        // pattern; negative values go down to -2^63.
         static Immediate parseNumericImmediate_(const std::string& token, const std::string& payload,
                                                 int base, Type type) {
-            try {
-                std::size_t parsedChars = 0;
-                const int64_t value = std::stoll(payload, &parsedChars, base);
-                if (payload.empty() || parsedChars != payload.size()) {
-                    throw std::runtime_error("Invalid numeric immediate: " + token);
-                }
-                Immediate immediate;
-                immediate.type = type;
-                immediate.numericalValue = value;
-                return immediate;
-            } catch (const std::invalid_argument&) {
+            std::size_t start = 0;
+            bool negative = false;
+            if (!payload.empty() && (payload[0] == '-' || payload[0] == '+')) {
+                negative = payload[0] == '-';
+                start = 1;
+            }
+            const std::string digits = payload.substr(start);
+            const auto isDigit = [base](unsigned char ch) {
+                if (base == 2) return ch == '0' || ch == '1';
+                if (base == 10) return std::isdigit(ch) != 0;
+                return std::isxdigit(ch) != 0;
+            };
+            if (digits.empty() || !std::all_of(digits.begin(), digits.end(), isDigit)) {
                 throw std::runtime_error("Invalid numeric immediate: " + token);
+            }
+
+            uint64_t magnitude = 0;
+            try {
+                magnitude = std::stoull(digits, nullptr, base);
             } catch (const std::out_of_range&) {
                 throw std::runtime_error("Numeric immediate is out of range: " + token);
             }
+            constexpr uint64_t MostNegativeMagnitude = uint64_t{1} << 63;
+            if (negative && magnitude > MostNegativeMagnitude) {
+                throw std::runtime_error("Numeric immediate is out of range: " + token);
+            }
+
+            Immediate immediate;
+            immediate.type = type;
+            immediate.numericalValue =
+                static_cast<int64_t>(negative ? uint64_t{0} - magnitude : magnitude);
+            return immediate;
         }
 
         static Register parseRegister_(const std::string& regStr) {

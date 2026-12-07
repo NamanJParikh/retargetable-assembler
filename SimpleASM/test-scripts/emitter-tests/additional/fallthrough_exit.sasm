@@ -1,0 +1,11 @@
+* SPEC: execution that falls off the end of .CODE stops like EXIT, with the low
+* byte of R0 as the status. 300 = 0x12C, so the status is 0x2C = 44.
+.DATA
+CELL    d0
+.CODE
+        LI      R0, d300
+        LI      R12, d9
+        ST      R12, CELL, d8
+        LI      R1, d1
+        LI      R2, d2
+        CMP     R2, R1

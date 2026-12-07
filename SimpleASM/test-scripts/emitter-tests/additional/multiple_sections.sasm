@@ -1,0 +1,19 @@
+* SPEC: lines are interpreted according to the most recently declared section,
+* so .DATA and .CODE may each appear more than once. Data entries keep source
+* order and code continues where the previous .CODE left off.
+.DATA
+A       d1
+.CODE
+        LMU     R1, A, d8
+.DATA
+B       d2
+.CODE
+        LMU     R2, B, d8
+        BRU     END
+.DATA
+C       t'c'
+.CODE
+        LI      R3, d3
+END     LA      R4, C
+        LI      R0, d0
+        EXIT

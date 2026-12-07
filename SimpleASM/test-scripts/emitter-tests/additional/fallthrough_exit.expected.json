@@ -1,0 +1,13 @@
+{
+  "stdout": "",
+  "stderr": "",
+  "exit_status": 44,
+  "registers": {
+    "R0": 300,
+    "R1": 1,
+    "R2": 2,
+    "R12": 9
+  },
+  "rc": 2,
+  "storage_hex": "0900000000000000"
+}

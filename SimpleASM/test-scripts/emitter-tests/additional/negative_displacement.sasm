@@ -1,0 +1,23 @@
+* SPEC: addresses can use [Rx - I], LABEL - I and LABEL + I as well as [Rx + I].
+.DATA
+A       d11
+B       d22
+C       d33
+.CODE
+        LA      R1, C
+        LMU     R2, [R1 - d16], d8
+        LMU     R3, C - d8, d8
+        LA      R4, [R1 - d8]
+        LMU     R5, [R4], d8
+        LA      R6, A + d16
+        LMU     R7, [R6 - d0], d8
+        LI      R8, d77
+        ST      R8, [R6 - d16], d1
+        LA      R9, B
+        LMU     R10, [R9 + d8], d8
+        LMU     R11, [R9 - d8], d8
+        LA      R12, [R9 + d4]
+        SUBI    R12, d4
+        LMU     R13, [R12], d8
+        LI      R0, d0
+        EXIT

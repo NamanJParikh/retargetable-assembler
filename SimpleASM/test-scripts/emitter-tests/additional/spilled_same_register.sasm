@@ -1,0 +1,29 @@
+* The same spilled register used as both operands of each two-register
+* instruction, plus a directly mapped register used the same way.
+.CODE
+        LI      R9, d6
+        ADD     R9, R9
+        LI      R10, d6
+        SUB     R10, R10
+        LI      R11, d6
+        MUL     R11, R11
+        LI      R12, d6
+        MULS    R12, R12
+        LI      R13, d6
+        DIV     R13, R13
+        LI      R14, d-6
+        DIVS    R14, R14
+        LI      R15, d6
+        XOR     R15, R15
+        LI      R1, d6
+        AND     R1, R1
+        LI      R2, d6
+        OR      R2, R2
+        LI      R3, d-6
+        DIVS    R3, R3
+        LI      R4, d6
+        DIV     R4, R4
+        LI      R5, d-1
+        CMPS    R5, R5
+        LI      R0, d0
+        EXIT

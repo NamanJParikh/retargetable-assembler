@@ -1,0 +1,49 @@
+* Every instruction with spilled registers (R9-R15 on x86, R10-R15 on ARM) as
+* destination, source, both, or the same register for both operands.
+.DATA
+CELL    d0
+CELL2   d0
+MSG     t'ok'
+.CODE
+        LI      R15, d1000
+        LI      R14, d7
+        LR      R13, R15
+        ADD     R13, R14
+        SUB     R13, R14
+        SUB     R13, R14
+        LR      R12, R13
+        MUL     R12, R14
+        MULS    R12, R14
+        DIV     R12, R14
+        DIVS    R12, R14
+        LI      R11, d-100
+        LR      R10, R11
+        DIVS    R10, R14
+        LI      R9, d240
+        AND     R9, R15
+        LI      R8, d240
+        OR      R8, R15
+        LR      R1, R15
+        XOR     R1, R14
+        ADDI    R15, d5
+        SUBI    R15, d10
+        LSH     R14, d3
+        RSH     R14, d1
+        RSHS    R11, d2
+        LI      R2, d50
+        ADD     R2, R15
+        DIV     R2, R14
+        CMP     R2, R13
+        LA      R10, CELL
+        ST      R15, [R10], d8
+        LMU     R3, [R10], d8
+        LMS     R4, [R10 + d8], d8
+        ST      R11, [R10 + d8], d2
+        LMS     R5, CELL2, d2
+        LMU     R6, CELL2, d2
+        LA      R9, MSG
+        WRTE    [R9]
+        WRTE    [R9 + d1]
+        LR      R7, R13
+        LI      R0, d3
+        EXIT
