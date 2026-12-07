@@ -1,0 +1,115 @@
+* Keeps all sixteen registers live across a loop and combines them with
+* every two-register instruction in each pairing of low and high registers
+* (R0-R8 are native on both targets, R9 and above may be spilled), including
+* an instruction whose two operands are the same register. Memory accesses use
+* high registers as both the address base and the stored/loaded value.
+* Exit status: low byte of the final mixed checksum in R0.
+.DATA
+TABLE  d11
+T1     d-3
+T2     d1311768467463790320
+T3     d255
+OUT0   d0
+OUT1   d0
+MSG    t'pressure ok'
+.CODE
+         LI R0, d1
+         LI R1, d2
+         LI R2, d3
+         LI R3, d5
+         LI R4, d7
+         LI R5, d11
+         LI R6, d13
+         LI R7, d17
+         LI R8, d19
+         LI R9, d23
+         LI R10, d29
+         LI R11, d31
+         LI R12, d37
+         LI R13, d41
+         LI R14, d43
+         LI R15, d6
+* R15 is the loop counter. Every other register feeds the next round.
+ROUND    ADD R9, R0
+         ADD R1, R10
+         ADD R11, R12
+         SUB R2, R13
+         SUB R14, R3
+         SUB R12, R9
+         MUL R10, R4
+         MULS R5, R11
+         MULS R13, R14
+         XOR R6, R12
+         XOR R11, R1
+         AND R13, R7
+         OR R14, R8
+         OR R8, R9
+         AND R3, R10
+         XOR R4, R13
+* Same-register operands on high and low registers.
+         ADD R12, R12
+         XOR R0, R0
+         SUB R9, R9
+         MUL R7, R7
+         ADDI R10, d1000003
+         SUBI R11, d999
+         LSH R12, d5
+         RSH R13, d3
+         RSHS R14, d2
+* Division with high-register dividend and divisor (divisors forced odd >= 1).
+         LR R0, R13
+         LI R9, d1
+         OR R0, R9
+         LR R9, R10
+         DIV R9, R0
+         LR R0, R5
+         LI R7, d7
+         OR R7, R0
+         DIVS R14, R7
+         LR R7, R11
+         LI R0, d3
+         OR R7, R0
+         DIV R12, R7
+         ADD R0, R9
+         ADD R0, R12
+         ADD R0, R14
+* Memory traffic with high registers as base and value.
+         LA R13, TABLE
+         LMS R11, [R13 + d8], d8
+         LMU R10, [R13 + d16], d4
+         ADD R10, R11
+         ST R10, [R13 + d32], d8
+         LA R12, OUT1
+         LMU R9, [R12 - d8], d2
+         ADD R9, R15
+         ST R9, [R12], d8
+         LMS R14, [R12 - d24], d1
+         LI R13, d0
+         LI R12, d0
+* Comparisons between high and low registers drive the loop.
+         CMPS R14, R6
+         BRC NEG, 01
+         ADDI R0, d5
+NEG      CMP R11, R11
+         BRC SAME, 00
+         LI R0, d99
+SAME     SUBI R15, d1
+         LI R7, d0
+         CMP R15, R7
+         BRC ROUND, 10
+* Fold all registers into R0.
+         ADD R0, R1
+         XOR R0, R2
+         ADD R0, R3
+         XOR R0, R4
+         ADD R0, R5
+         XOR R0, R6
+         ADD R0, R8
+         XOR R0, R9
+         ADD R0, R10
+         XOR R0, R11
+         ADD R0, R14
+         LA R13, MSG
+         WRTE [R13]
+         LI R13, d0
+         EXIT

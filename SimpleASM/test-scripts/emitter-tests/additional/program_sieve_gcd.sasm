@@ -1,0 +1,108 @@
+* Sieve of Eratosthenes over a 100-byte text buffer, using one-byte loads
+* and stores, followed by Euclid's algorithm (remainder via DIV/MUL/SUB) on
+* several pairs. The sieve buffer is rewritten as a map ('#' prime, '.' not
+* prime) and printed with WRTE.
+* Exit status: number of primes below 100 (25).
+.DATA
+SIEVE  t'????????????????????????????????????????????????????????????????????????????????????????????????????'
+NL     d10
+GCDS   d0
+LCMSUM d0
+.CODE
+* Mark every entry as a candidate (byte 1), then clear 0 and 1.
+         LA R1, SIEVE
+         LI R2, d0
+         LI R3, d100
+         LI R4, d1
+INIT     LR R5, R1
+         ADD R5, R2
+         ST R4, [R5], d1
+         ADDI R2, d1
+         CMP R2, R3
+         BRC INIT, 01
+         LI R4, d0
+         ST R4, [R1], d1
+         ST R4, [R1 + d1], d1
+* For p = 2 while p*p < 100: if sieve[p], clear p*p, p*p+p, ...
+         LI R2, d2
+OUTER    LR R6, R2
+         MUL R6, R2
+         CMP R6, R3
+         BRC COUNT, 10
+         BRC COUNT, 00
+         LR R5, R1
+         ADD R5, R2
+         LMU R7, [R5], d1
+         LI R8, d0
+         CMP R7, R8
+         BRC NEXTP, 00
+CROSS    LR R5, R1
+         ADD R5, R6
+         ST R8, [R5], d1
+         ADD R6, R2
+         CMP R6, R3
+         BRC CROSS, 01
+NEXTP    ADDI R2, d1
+         BRU OUTER
+* Count primes and rewrite the buffer as '#'/'.' characters.
+COUNT    LI R0, d0
+         LI R2, d0
+         LI R9, d35
+         LI R10, d46
+SCAN     LR R5, R1
+         ADD R5, R2
+         LMU R7, [R5], d1
+         LI R8, d1
+         CMP R7, R8
+         BRC COMPOSITE, 10
+         BRC COMPOSITE, 01
+         ADDI R0, d1
+         ST R9, [R5], d1
+         BRU STEP
+COMPOSITE ST R10, [R5], d1
+STEP     ADDI R2, d1
+         CMP R2, R3
+         BRC SCAN, 01
+         WRTE SIEVE
+         WRTE NL
+* gcd(a, b) for three pairs; accumulate gcds and lcm = a / g * b.
+         LI R11, d0
+         LI R12, d0
+         LI R13, d1071
+         LI R14, d462
+         BRU GCD
+PAIR2    LI R13, d832040
+         LI R14, d514229
+         BRU GCD
+PAIR3    LI R13, d9223372036854775806
+         LI R14, d6442450941
+         BRU GCD
+GCD      LR R1, R13
+         LR R2, R14
+EUCLID   LI R8, d0
+         CMP R2, R8
+         BRC GOTGCD, 00
+         LR R5, R1
+         DIV R5, R2
+         MUL R5, R2
+         LR R6, R1
+         SUB R6, R5
+         LR R1, R2
+         LR R2, R6
+         BRU EUCLID
+GOTGCD   ADD R11, R1
+         LR R15, R13
+         DIV R15, R1
+         MUL R15, R14
+         ADD R12, R15
+         ADDI R4, d1
+         LI R8, d1
+         CMP R4, R8
+         BRC PAIR2, 00
+         LI R8, d2
+         CMP R4, R8
+         BRC PAIR3, 00
+         ST R11, GCDS, d8
+         ST R12, LCMSUM, d8
+         LI R5, d0
+         EXIT

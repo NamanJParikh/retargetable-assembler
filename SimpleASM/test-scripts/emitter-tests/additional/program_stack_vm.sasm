@@ -1,0 +1,163 @@
+* A small stack-machine interpreter written in SimpleASM. The bytecode is a
+* text entry; each byte is one VM instruction:
+*   0-9 push digit    + - *  pop b, pop a, push a op b
+*   d dup   s swap   r rotate (a b c -> b c a)   p drop
+*   [ loop start      ] jump back to the matching [ if top of stack != 0
+*   . pop and print in decimal followed by a newline     q halt
+* Matching brackets are found by a backward scan with a depth counter, so
+* the dispatch exercises long compare chains, nested loops, and many labels.
+* The VM programs compute 20!, the sum 1..100, and a nested loop count (12).
+* Exit status: low byte of the number of VM instructions executed.
+.DATA
+CODE   t'145*[dr*s1-]p.055*4*[dr+s1-]p.03[4[r1+rr1-]p1-]p.q'
+S0     d0
+S1     d0
+S2     d0
+S3     d0
+S4     d0
+S5     d0
+S6     d0
+S7     d0
+BUF    t'........................'
+STEPS  d0
+.CODE
+* R1 = VM pc (address), R2 = VM stack pointer (next free slot), R0 = steps.
+         LA R1, CODE
+         LA R2, S0
+         LI R0, d0
+FETCH    LMU R3, [R1], d1
+         ADDI R1, d1
+         ADDI R0, d1
+* Digits: '0' (48) <= op <= '9' (57).
+         LI R4, d48
+         CMP R3, R4
+         BRC NOTDIGIT, 01
+         LI R4, d57
+         CMP R3, R4
+         BRC NOTDIGIT, 10
+         SUBI R3, d48
+         ST R3, [R2], d8
+         ADDI R2, d8
+         BRU FETCH
+NOTDIGIT LI R4, d43
+         CMP R3, R4
+         BRC OPADD, 00
+         LI R4, d45
+         CMP R3, R4
+         BRC OPSUB, 00
+         LI R4, d42
+         CMP R3, R4
+         BRC OPMUL, 00
+         LI R4, d100
+         CMP R3, R4
+         BRC OPDUP, 00
+         LI R4, d115
+         CMP R3, R4
+         BRC OPSWAP, 00
+         LI R4, d114
+         CMP R3, R4
+         BRC OPROT, 00
+         LI R4, d112
+         CMP R3, R4
+         BRC OPDROP, 00
+         LI R4, d91
+         CMP R3, R4
+         BRC FETCH, 00
+         LI R4, d93
+         CMP R3, R4
+         BRC OPLOOP, 00
+         LI R4, d46
+         CMP R3, R4
+         BRC OPPRINT, 00
+* Anything else (including 'q') halts.
+         BRU HALT
+* Binary operators: R5 = a, R6 = b.
+OPADD    LMU R6, [R2 - d8], d8
+         LMU R5, [R2 - d16], d8
+         ADD R5, R6
+         BRU BINDONE
+OPSUB    LMU R6, [R2 - d8], d8
+         LMU R5, [R2 - d16], d8
+         SUB R5, R6
+         BRU BINDONE
+OPMUL    LMU R6, [R2 - d8], d8
+         LMU R5, [R2 - d16], d8
+         MUL R5, R6
+BINDONE  SUBI R2, d8
+         ST R5, [R2 - d8], d8
+         BRU FETCH
+OPDUP    LMU R5, [R2 - d8], d8
+         ST R5, [R2], d8
+         ADDI R2, d8
+         BRU FETCH
+OPSWAP   LMU R5, [R2 - d16], d8
+         LMU R6, [R2 - d8], d8
+         ST R6, [R2 - d16], d8
+         ST R5, [R2 - d8], d8
+         BRU FETCH
+OPROT    LMU R5, [R2 - d24], d8
+         LMU R6, [R2 - d16], d8
+         LMU R7, [R2 - d8], d8
+         ST R6, [R2 - d24], d8
+         ST R7, [R2 - d16], d8
+         ST R5, [R2 - d8], d8
+         BRU FETCH
+OPDROP   SUBI R2, d8
+         BRU FETCH
+* ']' : R1 already points past ']'. Scan back from the ']' itself.
+OPLOOP   LMU R5, [R2 - d8], d8
+         LI R4, d0
+         CMP R5, R4
+         BRC FETCH, 00
+         SUBI R1, d1
+         LI R8, d0
+SCAN     SUBI R1, d1
+         LMU R3, [R1], d1
+         LI R4, d93
+         CMP R3, R4
+         BRC DEEPER, 00
+         LI R4, d91
+         CMP R3, R4
+         BRC SCAN, 01
+         BRC SCAN, 10
+         LI R4, d0
+         CMP R8, R4
+         BRC MATCHED, 00
+         SUBI R8, d1
+         BRU SCAN
+DEEPER   ADDI R8, d1
+         BRU SCAN
+MATCHED  ADDI R1, d1
+         BRU FETCH
+* '.' : pop and print in decimal. R9 = write pointer, R10 = value.
+OPPRINT  SUBI R2, d8
+         LMU R10, [R2], d8
+         LA R9, BUF
+         ADDI R9, d24
+         LI R11, d0
+         ST R11, [R9], d1
+         SUBI R9, d1
+         LI R11, d10
+         ST R11, [R9], d1
+DIGIT    LR R12, R10
+         DIV R12, R11
+         LR R13, R12
+         MUL R13, R11
+         LR R14, R10
+         SUB R14, R13
+         ADDI R14, d48
+         SUBI R9, d1
+         ST R14, [R9], d1
+         LR R10, R12
+         LI R4, d0
+         CMP R10, R4
+         BRC DIGIT, 10
+         WRTE [R9]
+         BRU FETCH
+HALT     ST R0, STEPS, d8
+         LA R15, S0
+         SUB R2, R15
+         LI R1, d0
+         LI R9, d0
+         LI R15, d0
+         EXIT

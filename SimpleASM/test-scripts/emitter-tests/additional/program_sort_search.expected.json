@@ -1,0 +1,25 @@
+{
+  "exit_status": 13,
+  "stdout": "",
+  "stderr": "",
+  "registers": {
+    "R0": 13,
+    "R1": 0,
+    "R2": 12,
+    "R3": 96,
+    "R4": 0,
+    "R5": 0,
+    "R6": 1000000007,
+    "R7": 0,
+    "R8": 0,
+    "R9": 9223372036854775807,
+    "R10": 9223372036854775807,
+    "R11": 10,
+    "R12": 12,
+    "R13": 11,
+    "R14": 9223372036854775807,
+    "R15": 96
+  },
+  "rc": 0,
+  "storage_hex": "0000000000000080b3fffffffffffffffcfffffffffffffffcffffffffffffffffffffffffffffff0000000000000000030000000000000011000000000000002a000000000000002a0000000000000007ca9a3b00000000ffffffffffffff7f2a00000000000000b3ffffffffffffff0500000000000000ffffffffffffff7f0d00000000000000"
+}

@@ -1,0 +1,81 @@
+* Prints selected Fibonacci numbers in decimal, up to F(93), the largest
+* that fits in an unsigned 64-bit register (it exceeds the signed range).
+* Digits are produced with unsigned DIV/MUL, stored a byte at a time into a
+* text buffer from right to left, and written with WRTE. A newline byte is
+* stored at runtime because text literals cannot contain one.
+* Exit status: the number of lines printed (expected 8).
+.DATA
+PREFIX t'F = '
+BUF    t'xxxxxxxxxxxxxxxxxxxxxxxx'
+LAST   d0
+.CODE
+* R1 = F(k), R2 = F(k+1), R3 = k, R0 = lines printed.
+* Print k in {0, 1, 2, 10, 50, 64, 92, 93}.
+         LI R1, d0
+         LI R2, d1
+         LI R3, d0
+         LI R0, d0
+LOOP     LI R6, d0
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d1
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d2
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d10
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d50
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d64
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d92
+         CMP R3, R6
+         BRC DOPRINT, 00
+         LI R6, d93
+         CMP R3, R6
+         BRC DOPRINT, 00
+         BRU ADVANCE
+* Convert R1 to decimal. R7 = write pointer (end of buffer), R8 = value.
+DOPRINT  LA R7, BUF
+         ADDI R7, d24
+         LI R9, d0
+         ST R9, [R7], d1
+         SUBI R7, d1
+         LI R9, d10
+         ST R9, [R7], d1
+         LR R8, R1
+         LI R10, d10
+DIGIT    LR R11, R8
+         DIV R11, R10
+         LR R12, R11
+         MUL R12, R10
+         LR R13, R8
+         SUB R13, R12
+         ADDI R13, d48
+         SUBI R7, d1
+         ST R13, [R7], d1
+         LR R8, R11
+         LI R9, d0
+         CMP R8, R9
+         BRC DIGIT, 10
+         WRTE PREFIX
+         WRTE [R7]
+         ADDI R0, d1
+* Advance: (F(k), F(k+1)) = (F(k+1), F(k) + F(k+1)), stop after k = 93.
+ADVANCE  LI R6, d93
+         CMP R3, R6
+         BRC DONE, 00
+         LR R14, R1
+         ADD R14, R2
+         LR R1, R2
+         LR R2, R14
+         ADDI R3, d1
+         BRU LOOP
+DONE     ST R1, LAST, d8
+         LI R7, d0
+         EXIT
