@@ -199,6 +199,16 @@ More details about fixtures, snapshots, and test behavior are in
 The `kaleidoscope/` directory contains the separate LLVM Kaleidoscope tutorial
 compiler. This project began as an exploration into LLVM and compilers and evolved into SimpleASM.
 
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+The code in `kaleidoscope/` is adapted from the
+[LLVM Kaleidoscope tutorial](https://llvm.org/docs/tutorial/MyFirstLanguageFrontend/index.html),
+which is part of the LLVM Project and licensed under the
+[Apache License v2.0 with LLVM Exceptions](https://llvm.org/LICENSE.txt).
+Portions derived from the tutorial remain under that license.
+
 # Personal Notes (taken throughout the project)
 
 ## Intro
