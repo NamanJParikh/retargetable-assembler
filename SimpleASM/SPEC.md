@@ -98,8 +98,32 @@ checks are conservative and do not replace runtime bounds checking. Values are
 tracked only within straight-line code (labels and branches forget them) and
 registers start unknown: a divisor is known after `LI`, and an address base is
 known after `LA` of a data label. A program that is not rejected can still
-divide by zero or access memory out of bounds at runtime; the result of doing
-so is undefined.
+divide by zero or access memory out of bounds at runtime. Runtime division by
+zero is undefined; runtime out-of-bounds accesses are defined below.
+
+## Memory Bounds
+
+Program storage is exactly the bytes declared in `.DATA` and by `DEF` entries,
+and it is the only memory a program can address. Every `LMU`, `LMS`, and `ST`
+access, and the address that `WRTE` starts reading from, must lie entirely
+inside storage.
+
+An access that falls outside storage stops the program before any byte is read
+or written, with exit status 1. Text already written to standard output stays
+written. The final register and storage state of a stopped program is not
+observable, and any diagnostic message is up to the implementation.
+
+`WRTE` writes text up to its zero terminator. If storage ends before a zero
+byte, `WRTE` writes the text up to the end of storage and execution continues
+normally.
+
+This is defined, rather than left undefined, so that a program's behavior never
+depends on what happens to lie outside its storage. Unchecked, the same faulty
+access could read garbage, silently overwrite unrelated state, or crash,
+depending on the target and on how memory happens to be laid out, so a single
+bug could behave differently on every target and be hard to trace. A clean,
+predictable stop keeps every program's observable behavior the same on every
+target and makes such bugs fail loudly at the access that caused them.
 
 ## Comments
 
@@ -223,16 +247,15 @@ access.
 
 ### Runtime Bounds Checks
 
-The language leaves runtime out-of-bounds accesses undefined, but every
-emitter checks each `LMU`, `LMS`, and `ST` access, and the start address of
-each `WRTE`, against program storage before performing it. An access that
-falls outside storage stops the program with exit status 1 before any byte is
-read or written, so it can never reach the native emitters' register spill
-slots or condition state, which live just after storage. The native targets
-write `SimpleASM memory access out of bounds` to standard error and skip the
-state snapshot; the Python emulator raises `IndexError`. `WRTE` stops at the
-end of storage if the text has no zero terminator before it. Programs and
-tests based on the SPEC must not rely on this.
+Every emitter implements the language's memory bounds rules (see "Memory
+Bounds") by checking each `LMU`, `LMS`, and `ST` access, and the start address
+of each `WRTE`, against program storage before performing it. Because the
+check happens first, an out-of-bounds access can never reach the native
+emitters' register spill slots or condition state, which live just after
+storage. On a failed check the native targets write
+`SimpleASM memory access out of bounds` to standard error, skip the state
+snapshot, and exit with status 1; the Python emulator raises `IndexError`,
+which also exits with status 1.
 
 ### Python Emitter
 

@@ -9,9 +9,7 @@ Semantics follow the SPEC. Where the SPEC leaves behavior undefined, this
 interpreter raises ``UndefinedBehavior`` instead of picking an answer, so a
 fixture can never silently depend on unspecified behavior:
 
-* runtime out-of-bounds memory or text accesses;
 * runtime division by zero;
-* text that is not NUL-terminated inside storage;
 * data addresses used in ways whose result depends on where storage is placed
   (for example multiplying an address, comparing it with a number, or storing
   it to memory). Addresses are tracked as offsets into storage, so fixtures
@@ -23,6 +21,10 @@ fixture can never silently depend on unspecified behavior:
 * the exit status when R0 was never written.
 
 Values the program never defines are left out of the expected results.
+
+A runtime out-of-bounds access is defined by the SPEC: the program stops with
+exit status 1 and its final state is not observable. The interpreter raises
+``OutOfBounds`` for it, carrying the standard output written before the stop.
 
 Run it directly to print the expected-results JSON for a program:
 
@@ -51,6 +53,16 @@ class SpecError(Exception):
 
 class UndefinedBehavior(Exception):
     """The program does something whose result the SPEC does not define."""
+
+
+class OutOfBounds(Exception):
+    """The program stopped with status 1 on an out-of-bounds access (SPEC "Memory Bounds")."""
+
+    exit_status = 1
+
+    def __init__(self, message, stdout):
+        super().__init__(message)
+        self.stdout = stdout
 
 
 class StepLimitExceeded(Exception):
@@ -259,8 +271,9 @@ class Machine:
 
     def check_range(self, offset, size):
         if offset < 0 or offset + size > len(self.storage):
-            raise UndefinedBehavior(
-                f"runtime access of {size} bytes at storage offset {offset} is out of bounds"
+            raise OutOfBounds(
+                f"runtime access of {size} bytes at storage offset {offset} is out of bounds",
+                self.stdout.decode("utf-8", errors="replace"),
             )
 
     def width(self, token):
@@ -408,7 +421,7 @@ class Machine:
             self.check_range(offset, 1)
             end = self.storage.find(b"\0", offset)
             if end < 0:
-                raise UndefinedBehavior("text is not NUL-terminated inside storage")
+                end = len(self.storage)  # Text runs to the end of storage.
             self.stdout += self.storage[offset:end]
         elif op == "EXIT":
             self.operands(operands, 0, op)
