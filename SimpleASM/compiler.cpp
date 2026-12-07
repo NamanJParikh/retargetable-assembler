@@ -3209,7 +3209,7 @@ static std::optional<Architecture> parseArchitecture_(const std::string& value) 
 }
 
 static void printUsage_(const char* argv0) {
-    std::cerr << "Usage: " << argv0 << " [--emit <target>] [-o <output_file>] <source_file.s>\n"
+    std::cerr << "Usage: " << argv0 << " [--emit <target>] [-o <output_file>] <source_file.sasm>\n"
               << "Targets: print, x86, arm, python\n"
               << "Default target: print (prints the parsed program)\n"
               << "Debugging options:\n"
@@ -3218,7 +3218,10 @@ static void printUsage_(const char* argv0) {
 }
 
 int main(int argc, char* argv[]) {
-    std::optional<Architecture> target;
+    // GCC's -Wmaybe-uninitialized misfires on std::optional<Architecture> here,
+    // so the "no target, print the program" case is a separate flag.
+    bool emitTarget = false;
+    Architecture target = Architecture::Python;
     std::optional<int> x86StateSnapshotFd;
     std::optional<int> armStateSnapshotFd;
     std::string sourceFile;
@@ -3237,7 +3240,7 @@ int main(int argc, char* argv[]) {
             }
             const std::string next = argv[++i];
             if (next == "print") {
-                target = std::nullopt;
+                emitTarget = false;
                 continue;
             }
             const auto parsedTarget = parseArchitecture_(next);
@@ -3246,7 +3249,8 @@ int main(int argc, char* argv[]) {
                 printUsage_(argv[0]);
                 return 1;
             }
-            target = parsedTarget;
+            emitTarget = true;
+            target = *parsedTarget;
             continue;
         }
         if (arg == "--output" || arg == "-o") {
@@ -3300,7 +3304,7 @@ int main(int argc, char* argv[]) {
         if (arg.rfind("--emit=", 0) == 0) {
             const std::string next = arg.substr(7);
             if (next == "print") {
-                target = std::nullopt;
+                emitTarget = false;
                 continue;
             }
             const auto parsedTarget = parseArchitecture_(next);
@@ -3309,7 +3313,8 @@ int main(int argc, char* argv[]) {
                 printUsage_(argv[0]);
                 return 1;
             }
-            target = parsedTarget;
+            emitTarget = true;
+            target = *parsedTarget;
             continue;
         }
         if (sourceFile.empty()) {
@@ -3326,15 +3331,15 @@ int main(int argc, char* argv[]) {
         printUsage_(argv[0]);
         return 1;
     }
-    if (!outputFile.empty() && !target.has_value()) {
+    if (!outputFile.empty() && !emitTarget) {
         std::cerr << "--output is only supported with --emit python, x86, or arm\n";
         return 1;
     }
-    if (x86StateSnapshotFd && (!target.has_value() || *target != Architecture::X86)) {
+    if (x86StateSnapshotFd && (!emitTarget || target != Architecture::X86)) {
         std::cerr << "--x86-state-fd is only supported with --emit x86\n";
         return 1;
     }
-    if (armStateSnapshotFd && (!target.has_value() || *target != Architecture::ARM)) {
+    if (armStateSnapshotFd && (!emitTarget || target != Architecture::ARM)) {
         std::cerr << "--arm-state-fd is only supported with --emit arm\n";
         return 1;
     }
@@ -3343,11 +3348,11 @@ int main(int argc, char* argv[]) {
         Parser parser(sourceFile);
         const Program program = parser.parse();
 
-        if (target.has_value()) {
-            const auto emitter = createEmitter(*target, x86StateSnapshotFd, armStateSnapshotFd);
+        if (emitTarget) {
+            const auto emitter = createEmitter(target, x86StateSnapshotFd, armStateSnapshotFd);
             const auto output = emitter->emit(program);
             std::filesystem::path defaultOutputPath(sourceFile);
-            defaultOutputPath.replace_extension(*target == Architecture::Python ? ".py" : ".out");
+            defaultOutputPath.replace_extension(target == Architecture::Python ? ".py" : ".out");
             const std::filesystem::path outputPath = outputFile.empty()
                 ? defaultOutputPath : std::filesystem::path(outputFile);
             if (std::filesystem::absolute(outputPath).lexically_normal() ==
@@ -3368,7 +3373,7 @@ int main(int argc, char* argv[]) {
             if (!file) {
                 throw std::runtime_error("Could not close output file: " + outputPath.string());
             }
-            if (*target == Architecture::X86 || *target == Architecture::ARM) {
+            if (target == Architecture::X86 || target == Architecture::ARM) {
                 std::error_code permissionError;
                 std::filesystem::permissions(outputPath,
                     std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
@@ -3380,7 +3385,7 @@ int main(int argc, char* argv[]) {
                     throw std::runtime_error("Could not make executable file executable: " +
                                              permissionError.message());
                 }
-                std::cerr << (*target == Architecture::X86
+                std::cerr << (target == Architecture::X86
                     ? "Wrote x86-64 Linux executable: "
                     : "Wrote AArch64 Linux executable: ")
                           << outputPath.string() << '\n';
