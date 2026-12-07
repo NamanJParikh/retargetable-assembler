@@ -91,296 +91,11 @@ enum class Architecture {
 };
 
 // ============================================================================
-// Python emitter code-generation helpers
+// Emitter interface and target backend classes
 // ============================================================================
 
 static std::string registerName(Register reg);
 static std::string opcodeName(Opcode opcode);
-
-static std::string pythonStringLiteral(const std::string& value) {
-    static constexpr char hexDigits[] = "0123456789abcdef";
-    std::string result = "'";
-    for (unsigned char ch : value) {
-        switch (ch) {
-            case '\\': result += "\\\\"; break;
-            case '\'': result += "\\'"; break;
-            case '\n': result += "\\n"; break;
-            case '\r': result += "\\r"; break;
-            case '\t': result += "\\t"; break;
-            case '\b': result += "\\b"; break;
-            case '\f': result += "\\f"; break;
-            default:
-                if (ch < 0x20 || ch == 0x7f) {
-                    result += "\\x";
-                    result += hexDigits[ch >> 4];
-                    result += hexDigits[ch & 0x0f];
-                } else {
-                    result += static_cast<char>(ch);
-                }
-        }
-    }
-    result += '\'';
-    return result;
-}
-
-static const Operand& pythonOperandAt(const Instruction& instruction, std::size_t index) {
-    if (index >= instruction.operands.size()) {
-        throw std::invalid_argument(opcodeName(instruction.opcode) + " has too few operands");
-    }
-    return instruction.operands[index];
-}
-
-static void requirePythonOperandCount(const Instruction& instruction, std::size_t count) {
-    if (instruction.operands.size() != count) {
-        throw std::invalid_argument(opcodeName(instruction.opcode) + " requires " +
-                                    std::to_string(count) + " operands");
-    }
-}
-
-static Register pythonRegisterOperand(const Instruction& instruction, std::size_t index) {
-    const auto* reg = std::get_if<Register>(&pythonOperandAt(instruction, index));
-    if (!reg || *reg == Register::Rc) {
-        throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
-                                    std::to_string(index + 1) + " must be a general register");
-    }
-    return *reg;
-}
-
-static int64_t pythonImmediateOperand(const Instruction& instruction, std::size_t index) {
-    const auto* immediate = std::get_if<Immediate>(&pythonOperandAt(instruction, index));
-    if (!immediate || immediate->type == Type::Text) {
-        throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
-                                    std::to_string(index + 1) + " must be a numeric immediate");
-    }
-    return immediate->numericalValue;
-}
-
-static std::string pythonRegisterExpression(Register reg) {
-    return "registers[" + std::to_string(static_cast<int>(reg)) + "]";
-}
-
-static std::string pythonAddressExpression(const Instruction& instruction, std::size_t index,
-                                           const std::map<std::string, std::size_t>& dataLabels) {
-    const auto* address = std::get_if<Address>(&pythonOperandAt(instruction, index));
-    if (!address || (!address->label && !address->baseRegister)) {
-        throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
-                                    std::to_string(index + 1) + " must be an address");
-    }
-
-    std::ostringstream expression;
-    expression << "address_of(";
-    if (address->label) {
-        if (dataLabels.find(*address->label) == dataLabels.end()) {
-            throw std::invalid_argument("Unknown data label in address: " + *address->label);
-        }
-        expression << pythonStringLiteral(*address->label) << ", None";
-    } else {
-        if (*address->baseRegister == Register::Rc) {
-            throw std::invalid_argument("Invalid SimpleASM address base register");
-        }
-        expression << "None, " << static_cast<int>(*address->baseRegister);
-    }
-    expression << ", " << address->displacement << ", registers, data_labels)";
-    return expression.str();
-}
-
-static std::string pythonBranchLabel(const Instruction& instruction, std::size_t index,
-                                     const std::map<std::string, std::size_t>& codeLabels) {
-    const Operand& operand = pythonOperandAt(instruction, index);
-    std::string label;
-    if (const auto* address = std::get_if<Address>(&operand); address && address->label) {
-        label = *address->label;
-    } else if (const auto* value = std::get_if<std::string>(&operand)) {
-        label = *value;
-    } else {
-        throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
-                                    std::to_string(index + 1) + " must be a code label");
-    }
-    if (codeLabels.find(label) == codeLabels.end()) {
-        throw std::invalid_argument("Unknown code label: " + label);
-    }
-    return label;
-}
-
-static void emitPythonInstruction(std::ostream& out, const Instruction& instruction, std::size_t index,
-                                  const std::map<std::string, std::size_t>& codeLabels,
-                                  const std::map<std::string, std::size_t>& dataLabels) {
-    auto regExpr = [&](std::size_t operandIndex) {
-        return pythonRegisterExpression(pythonRegisterOperand(instruction, operandIndex));
-    };
-    auto setReg = [&](std::size_t operandIndex, const std::string& value) {
-        const Register reg = pythonRegisterOperand(instruction, operandIndex);
-        out << "            set_register(registers, " << static_cast<int>(reg) << ", " << value << ")\n";
-    };
-    auto addressExpr = [&](std::size_t operandIndex) {
-        return pythonAddressExpression(instruction, operandIndex, dataLabels);
-    };
-    auto emitNext = [&]() {
-        out << "            pc += 1\n";
-    };
-    auto emitBinary = [&](const char* operation, bool signedOperands = false) {
-        requirePythonOperandCount(instruction, 2);
-        const std::string left = regExpr(0);
-        const std::string right = regExpr(1);
-        const std::string lhs = signedOperands ? "signed64(" + left + ")" : left;
-        const std::string rhs = signedOperands ? "signed64(" + right + ")" : right;
-        setReg(0, lhs + " " + operation + " " + rhs);
-        emitNext();
-    };
-
-    out << "        " << (index == 0 ? "if" : "elif") << " pc == " << index << ":\n";
-    switch (instruction.opcode) {
-        case Opcode::LI:
-            requirePythonOperandCount(instruction, 2);
-            if (const auto* immediate = std::get_if<Immediate>(&pythonOperandAt(instruction, 1));
-                immediate && immediate->type != Type::Text) {
-                setReg(0, std::to_string(immediate->numericalValue));
-            } else {
-                throw std::invalid_argument("LI operand 2 must be a numeric immediate");
-            }
-            emitNext();
-            break;
-        case Opcode::LR:
-            requirePythonOperandCount(instruction, 2);
-            setReg(0, regExpr(1));
-            emitNext();
-            break;
-        case Opcode::LA:
-            requirePythonOperandCount(instruction, 2);
-            setReg(0, addressExpr(1));
-            emitNext();
-            break;
-        case Opcode::LMU:
-        case Opcode::LMS: {
-            requirePythonOperandCount(instruction, 3);
-            const int64_t size = pythonImmediateOperand(instruction, 2);
-            if (size < 1 || size > 8) {
-                throw std::invalid_argument(opcodeName(instruction.opcode) + " size must be between 1 and 8 bytes");
-            }
-            const std::string read = "read_memory(memory, " + addressExpr(1) + ", " +
-                                    std::to_string(size) + ", " +
-                                    (instruction.opcode == Opcode::LMS ? "True" : "False") + ")";
-            setReg(0, read);
-            emitNext();
-            break;
-        }
-        case Opcode::ST: {
-            requirePythonOperandCount(instruction, 3);
-            const int64_t size = pythonImmediateOperand(instruction, 2);
-            if (size < 1 || size > 8) {
-                throw std::invalid_argument("ST size must be between 1 and 8 bytes");
-            }
-            out << "            write_memory(memory, " << addressExpr(1) << ", " << regExpr(0)
-                << ", " << size << ")\n";
-            emitNext();
-            break;
-        }
-        case Opcode::AND: emitBinary("&"); break;
-        case Opcode::OR: emitBinary("|"); break;
-        case Opcode::XOR: emitBinary("^"); break;
-        case Opcode::ADD: emitBinary("+"); break;
-        case Opcode::SUB: emitBinary("-"); break;
-        case Opcode::MUL: emitBinary("*"); break;
-        case Opcode::MULS: emitBinary("*", true); break;
-        case Opcode::DIV:
-        case Opcode::DIVS: {
-            requirePythonOperandCount(instruction, 2);
-            const std::string lhs = regExpr(0);
-            const std::string rhs = regExpr(1);
-            if (instruction.opcode == Opcode::DIV) {
-                setReg(0, lhs + " // " + rhs);
-            } else {
-                setReg(0, "signed_divide(" + lhs + ", " + rhs + ")");
-            }
-            emitNext();
-            break;
-        }
-        case Opcode::ADDI:
-        case Opcode::SUBI: {
-            requirePythonOperandCount(instruction, 2);
-            const int64_t immediate = pythonImmediateOperand(instruction, 1);
-            setReg(0, regExpr(0) + (instruction.opcode == Opcode::ADDI ? " + " : " - ") +
-                      std::to_string(immediate));
-            emitNext();
-            break;
-        }
-        case Opcode::LSH:
-        case Opcode::RSH:
-        case Opcode::RSHS: {
-            requirePythonOperandCount(instruction, 2);
-            const int64_t shift = pythonImmediateOperand(instruction, 1);
-            if (shift < 0 || shift > 63) {
-                throw std::invalid_argument(opcodeName(instruction.opcode) + " shift must be between 0 and 63");
-            }
-            const std::string value = regExpr(0);
-            std::string shifted = value + (instruction.opcode == Opcode::LSH ? " << " : " >> ") +
-                                  std::to_string(shift);
-            if (instruction.opcode == Opcode::RSHS) {
-                shifted = "signed64(" + value + ") >> " + std::to_string(shift);
-            }
-            setReg(0, shifted);
-            emitNext();
-            break;
-        }
-        case Opcode::CMP:
-        case Opcode::CMPS: {
-            requirePythonOperandCount(instruction, 2);
-            const std::string left = regExpr(0);
-            const std::string right = regExpr(1);
-            const std::string lhs = instruction.opcode == Opcode::CMPS ? "signed64(" + left + ")" : left;
-            const std::string rhs = instruction.opcode == Opcode::CMPS ? "signed64(" + right + ")" : right;
-            out << "            registers[16] = 0 if " << lhs << " == " << rhs
-                << " else (1 if " << lhs << " < " << rhs << " else 2)\n";
-            emitNext();
-            break;
-        }
-        case Opcode::BRU: {
-            requirePythonOperandCount(instruction, 1);
-            const std::string label = pythonBranchLabel(instruction, 0, codeLabels);
-            out << "            pc = code_labels[" << pythonStringLiteral(label) << "]\n";
-            break;
-        }
-        case Opcode::BRC: {
-            requirePythonOperandCount(instruction, 2);
-            const std::string label = pythonBranchLabel(instruction, 0, codeLabels);
-            const Operand& conditionOperand = pythonOperandAt(instruction, 1);
-            std::string condition;
-            if (const auto* value = std::get_if<std::string>(&conditionOperand)) {
-                if (value->size() != 2 ||
-                    !std::all_of(value->begin(), value->end(), [](char ch) { return ch == '0' || ch == '1'; })) {
-                    throw std::invalid_argument("BRC condition must be a 2-bit condition code");
-                }
-                condition = "int(" + pythonStringLiteral(*value) + ", 2)";
-            } else if (const auto* immediate = std::get_if<Immediate>(&conditionOperand);
-                       immediate && immediate->type != Type::Text &&
-                       immediate->numericalValue >= 0 && immediate->numericalValue <= 3) {
-                condition = std::to_string(immediate->numericalValue);
-            } else {
-                throw std::invalid_argument("BRC condition must be a 2-bit condition code");
-            }
-            out << "            if registers[16] == " << condition << ":\n"
-                << "                pc = code_labels[" << pythonStringLiteral(label) << "]\n"
-                << "            else:\n"
-                << "                pc += 1\n";
-            break;
-        }
-        case Opcode::WRTE:
-            requirePythonOperandCount(instruction, 1);
-            out << "            write_text(memory, " << addressExpr(0) << ")\n";
-            emitNext();
-            break;
-        case Opcode::EXIT:
-            requirePythonOperandCount(instruction, 0);
-            out << "            break\n";
-            break;
-        case Opcode::DEF:
-            throw std::invalid_argument("DEF must be represented in the data section");
-    }
-}
-
-// ============================================================================
-// Emitter interface and target backend classes
-// ============================================================================
 
 class Emitter {
     public:
@@ -2393,125 +2108,442 @@ class ARMEmitter final : public Emitter {
         }
 };
 
-class PythonEmitter final : public Emitter {
-    public:
-        std::vector<uint8_t> emit(const Program& program) const override {
-            std::vector<uint8_t> memory;
-            std::map<std::string, std::size_t> dataLabels;
-            for (const auto& entry : program.dataSection) {
+class PythonCodeGenerator {
+    private:
+        static constexpr int ConditionRegisterIndex = 16;
+
+        const Program& program_;
+        std::vector<uint8_t> data_;
+        std::map<std::string, std::size_t> dataLabels_;
+        std::map<std::string, std::size_t> codeLabels_;
+        std::ostringstream script_;
+
+        static std::string stringLiteral(const std::string& value) {
+            static constexpr char hexDigits[] = "0123456789abcdef";
+            std::string result = "'";
+            for (unsigned char ch : value) {
+                switch (ch) {
+                    case '\\': result += "\\\\"; break;
+                    case '\'': result += "\\'"; break;
+                    case '\n': result += "\\n"; break;
+                    case '\r': result += "\\r"; break;
+                    case '\t': result += "\\t"; break;
+                    case '\b': result += "\\b"; break;
+                    case '\f': result += "\\f"; break;
+                    default:
+                        if (ch < 0x20 || ch == 0x7f) {
+                            result += "\\x";
+                            result += hexDigits[ch >> 4];
+                            result += hexDigits[ch & 0x0f];
+                        } else {
+                            result += static_cast<char>(ch);
+                        }
+                }
+            }
+            result += '\'';
+            return result;
+        }
+
+        static const Operand& operandAt(const Instruction& instruction, std::size_t index) {
+            if (index >= instruction.operands.size()) {
+                throw std::invalid_argument(opcodeName(instruction.opcode) + " has too few operands");
+            }
+            return instruction.operands[index];
+        }
+
+        static void requireOperandCount(const Instruction& instruction, std::size_t count) {
+            if (instruction.operands.size() != count) {
+                throw std::invalid_argument(opcodeName(instruction.opcode) + " requires " +
+                                            std::to_string(count) + " operands");
+            }
+        }
+
+        static Register registerOperand(const Instruction& instruction, std::size_t index) {
+            const auto* reg = std::get_if<Register>(&operandAt(instruction, index));
+            if (!reg || *reg == Register::Rc) {
+                throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
+                                            std::to_string(index + 1) + " must be a general register");
+            }
+            return *reg;
+        }
+
+        static int64_t immediate(const Instruction& instruction, std::size_t index) {
+            const auto* value = std::get_if<Immediate>(&operandAt(instruction, index));
+            if (!value || value->type == Type::Text) {
+                throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
+                                            std::to_string(index + 1) + " must be a numeric immediate");
+            }
+            return value->numericalValue;
+        }
+
+        static std::string registerExpression(const Instruction& instruction, std::size_t index) {
+            const Register reg = registerOperand(instruction, index);
+            return "registers[" + std::to_string(static_cast<int>(reg)) + "]";
+        }
+
+        std::string addressExpression(const Instruction& instruction, std::size_t index) const {
+            const auto* address = std::get_if<Address>(&operandAt(instruction, index));
+            if (!address || (!address->label && !address->baseRegister)) {
+                throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
+                                            std::to_string(index + 1) + " must be an address");
+            }
+
+            std::ostringstream expression;
+            expression << "address_of(";
+            if (address->label) {
+                if (dataLabels_.find(*address->label) == dataLabels_.end()) {
+                    throw std::invalid_argument("Unknown data label in address: " + *address->label);
+                }
+                expression << stringLiteral(*address->label) << ", None";
+            } else {
+                if (*address->baseRegister == Register::Rc) {
+                    throw std::invalid_argument("Invalid SimpleASM address base register");
+                }
+                expression << "None, " << static_cast<int>(*address->baseRegister);
+            }
+            expression << ", " << address->displacement << ", registers, data_labels)";
+            return expression.str();
+        }
+
+        std::string branchLabel(const Instruction& instruction, std::size_t index) const {
+            const Operand& operand = operandAt(instruction, index);
+            std::string label;
+            if (const auto* address = std::get_if<Address>(&operand); address && address->label) {
+                label = *address->label;
+            } else if (const auto* value = std::get_if<std::string>(&operand)) {
+                label = *value;
+            } else {
+                throw std::invalid_argument(opcodeName(instruction.opcode) + " operand " +
+                                            std::to_string(index + 1) + " must be a code label");
+            }
+            if (codeLabels_.find(label) == codeLabels_.end()) {
+                throw std::invalid_argument("Unknown code label: " + label);
+            }
+            return label;
+        }
+
+        static std::string branchCondition(const Instruction& instruction, std::size_t index) {
+            const Operand& operand = operandAt(instruction, index);
+            if (const auto* value = std::get_if<std::string>(&operand)) {
+                if (value->size() != 2 ||
+                    !std::all_of(value->begin(), value->end(), [](char ch) { return ch == '0' || ch == '1'; })) {
+                    throw std::invalid_argument("BRC condition must be a 2-bit condition code");
+                }
+                return "int(" + stringLiteral(*value) + ", 2)";
+            }
+            if (const auto* value = std::get_if<Immediate>(&operand);
+                value && value->type != Type::Text && value->numericalValue >= 0 && value->numericalValue <= 3) {
+                return std::to_string(value->numericalValue);
+            }
+            throw std::invalid_argument("BRC condition must be a 2-bit condition code");
+        }
+
+        void emitSetRegister(const Instruction& instruction, std::size_t index, const std::string& value) {
+            const Register reg = registerOperand(instruction, index);
+            script_ << "            set_register(registers, " << static_cast<int>(reg) << ", " << value << ")\n";
+        }
+
+        void emitNext() {
+            script_ << "            pc += 1\n";
+        }
+
+        void emitBinary(const Instruction& instruction, const char* operation, bool signedOperands = false) {
+            requireOperandCount(instruction, 2);
+            const std::string left = registerExpression(instruction, 0);
+            const std::string right = registerExpression(instruction, 1);
+            const std::string lhs = signedOperands ? "signed64(" + left + ")" : left;
+            const std::string rhs = signedOperands ? "signed64(" + right + ")" : right;
+            emitSetRegister(instruction, 0, lhs + " " + operation + " " + rhs);
+            emitNext();
+        }
+
+        void emitInstruction(const Instruction& instruction, std::size_t index) {
+            script_ << "        " << (index == 0 ? "if" : "elif") << " pc == " << index << ":\n";
+            switch (instruction.opcode) {
+                case Opcode::LI:
+                    requireOperandCount(instruction, 2);
+                    if (const auto* value = std::get_if<Immediate>(&operandAt(instruction, 1));
+                        value && value->type != Type::Text) {
+                        emitSetRegister(instruction, 0, std::to_string(value->numericalValue));
+                    } else {
+                        throw std::invalid_argument("LI operand 2 must be a numeric immediate");
+                    }
+                    emitNext();
+                    break;
+                case Opcode::LR:
+                    requireOperandCount(instruction, 2);
+                    emitSetRegister(instruction, 0, registerExpression(instruction, 1));
+                    emitNext();
+                    break;
+                case Opcode::LA:
+                    requireOperandCount(instruction, 2);
+                    emitSetRegister(instruction, 0, addressExpression(instruction, 1));
+                    emitNext();
+                    break;
+                case Opcode::LMU:
+                case Opcode::LMS: {
+                    requireOperandCount(instruction, 3);
+                    const int64_t size = immediate(instruction, 2);
+                    if (size < 1 || size > 8) {
+                        throw std::invalid_argument(opcodeName(instruction.opcode) +
+                                                    " size must be between 1 and 8 bytes");
+                    }
+                    const std::string read = "read_memory(memory, " + addressExpression(instruction, 1) + ", " +
+                                             std::to_string(size) + ", " +
+                                             (instruction.opcode == Opcode::LMS ? "True" : "False") + ")";
+                    emitSetRegister(instruction, 0, read);
+                    emitNext();
+                    break;
+                }
+                case Opcode::ST: {
+                    requireOperandCount(instruction, 3);
+                    const int64_t size = immediate(instruction, 2);
+                    if (size < 1 || size > 8) {
+                        throw std::invalid_argument("ST size must be between 1 and 8 bytes");
+                    }
+                    script_ << "            write_memory(memory, " << addressExpression(instruction, 1) << ", "
+                            << registerExpression(instruction, 0) << ", " << size << ")\n";
+                    emitNext();
+                    break;
+                }
+                case Opcode::AND: emitBinary(instruction, "&"); break;
+                case Opcode::OR: emitBinary(instruction, "|"); break;
+                case Opcode::XOR: emitBinary(instruction, "^"); break;
+                case Opcode::ADD: emitBinary(instruction, "+"); break;
+                case Opcode::SUB: emitBinary(instruction, "-"); break;
+                case Opcode::MUL: emitBinary(instruction, "*"); break;
+                case Opcode::MULS: emitBinary(instruction, "*", true); break;
+                case Opcode::DIV:
+                case Opcode::DIVS: {
+                    requireOperandCount(instruction, 2);
+                    const std::string lhs = registerExpression(instruction, 0);
+                    const std::string rhs = registerExpression(instruction, 1);
+                    if (instruction.opcode == Opcode::DIV) {
+                        emitSetRegister(instruction, 0, lhs + " // " + rhs);
+                    } else {
+                        emitSetRegister(instruction, 0, "signed_divide(" + lhs + ", " + rhs + ")");
+                    }
+                    emitNext();
+                    break;
+                }
+                case Opcode::ADDI:
+                case Opcode::SUBI: {
+                    requireOperandCount(instruction, 2);
+                    const int64_t value = immediate(instruction, 1);
+                    emitSetRegister(instruction, 0, registerExpression(instruction, 0) +
+                                                        (instruction.opcode == Opcode::ADDI ? " + " : " - ") +
+                                                        std::to_string(value));
+                    emitNext();
+                    break;
+                }
+                case Opcode::LSH:
+                case Opcode::RSH:
+                case Opcode::RSHS: {
+                    requireOperandCount(instruction, 2);
+                    const int64_t shift = immediate(instruction, 1);
+                    if (shift < 0 || shift > 63) {
+                        throw std::invalid_argument(opcodeName(instruction.opcode) +
+                                                    " shift must be between 0 and 63");
+                    }
+                    const std::string value = registerExpression(instruction, 0);
+                    std::string shifted = value + (instruction.opcode == Opcode::LSH ? " << " : " >> ") +
+                                          std::to_string(shift);
+                    if (instruction.opcode == Opcode::RSHS) {
+                        shifted = "signed64(" + value + ") >> " + std::to_string(shift);
+                    }
+                    emitSetRegister(instruction, 0, shifted);
+                    emitNext();
+                    break;
+                }
+                case Opcode::CMP:
+                case Opcode::CMPS: {
+                    requireOperandCount(instruction, 2);
+                    const std::string left = registerExpression(instruction, 0);
+                    const std::string right = registerExpression(instruction, 1);
+                    const bool isSigned = instruction.opcode == Opcode::CMPS;
+                    const std::string lhs = isSigned ? "signed64(" + left + ")" : left;
+                    const std::string rhs = isSigned ? "signed64(" + right + ")" : right;
+                    script_ << "            registers[" << ConditionRegisterIndex << "] = 0 if " << lhs << " == "
+                            << rhs << " else (1 if " << lhs << " < " << rhs << " else 2)\n";
+                    emitNext();
+                    break;
+                }
+                case Opcode::BRU: {
+                    requireOperandCount(instruction, 1);
+                    const std::string label = branchLabel(instruction, 0);
+                    script_ << "            pc = code_labels[" << stringLiteral(label) << "]\n";
+                    break;
+                }
+                case Opcode::BRC: {
+                    requireOperandCount(instruction, 2);
+                    const std::string label = branchLabel(instruction, 0);
+                    const std::string condition = branchCondition(instruction, 1);
+                    script_ << "            if registers[" << ConditionRegisterIndex << "] == " << condition << ":\n"
+                            << "                pc = code_labels[" << stringLiteral(label) << "]\n"
+                            << "            else:\n"
+                            << "                pc += 1\n";
+                    break;
+                }
+                case Opcode::WRTE:
+                    requireOperandCount(instruction, 1);
+                    script_ << "            write_text(memory, " << addressExpression(instruction, 0) << ")\n";
+                    emitNext();
+                    break;
+                case Opcode::EXIT:
+                    requireOperandCount(instruction, 0);
+                    script_ << "            break\n";
+                    break;
+                case Opcode::DEF:
+                    throw std::invalid_argument("DEF must be represented in the data section");
+            }
+        }
+
+        void buildData() {
+            for (const auto& entry : program_.dataSection) {
                 if (!entry.label.empty()) {
-                    dataLabels[entry.label] = memory.size();
+                    dataLabels_[entry.label] = data_.size();
                 }
                 if (entry.value.type == Type::Text) {
                     for (unsigned char byte : entry.value.textValue) {
-                        memory.push_back(byte);
+                        data_.push_back(byte);
                     }
-                    memory.push_back(0);
+                    data_.push_back(0);
                 } else {
-                    const uint64_t value = static_cast<uint64_t>(entry.value.numericalValue);
-                    for (int byte = 0; byte < 8; ++byte) {
-                        memory.push_back(static_cast<uint8_t>(value >> (byte * 8)));
-                    }
+                    append64(data_, static_cast<uint64_t>(entry.value.numericalValue));
                 }
             }
-            rejectStaticallyInvalidOperations(
-                program, dataLabels, memory, memory.size(), "Python");
+        }
 
-            std::map<std::string, std::size_t> codeLabels;
-            for (std::size_t index = 0; index < program.codeSection.size(); ++index) {
-                if (program.codeSection[index].label) {
-                    codeLabels[*program.codeSection[index].label] = index;
+        void rejectStaticallyInvalidOperations() const {
+            ::rejectStaticallyInvalidOperations(
+                program_, dataLabels_, data_, data_.size(), "Python");
+        }
+
+        void buildCodeLabels() {
+            // Python branches jump to instruction indices, so every label must be
+            // known before the dispatch loop is emitted.
+            for (std::size_t index = 0; index < program_.codeSection.size(); ++index) {
+                if (program_.codeSection[index].label) {
+                    codeLabels_[*program_.codeSection[index].label] = index;
                 }
             }
+        }
 
-            std::ostringstream script;
-            script << "#!/usr/bin/env python3\n"
-                      "\"\"\"Generated Python emulator for a SimpleASM program.\"\"\"\n"
-                      "import sys\n\n"
-                      "MASK64 = (1 << 64) - 1\n\n"
-                      "def signed64(value):\n"
-                      "    value &= MASK64\n"
-                      "    return value - (1 << 64) if value & (1 << 63) else value\n\n"
-                      "def set_register(registers, index, value):\n"
-                      "    registers[index] = value & (3 if index == 16 else MASK64)\n\n"
-                      "def signed_divide(left, right):\n"
-                      "    left, right = signed64(left), signed64(right)\n"
-                      "    if right == 0:\n"
-                      "        raise ZeroDivisionError('SimpleASM signed division by zero')\n"
-                      "    if left == -(1 << 63) and right == -1:\n"
-                      "        return left\n"
-                      "    quotient = abs(left) // abs(right)\n"
-                      "    return -quotient if (left < 0) != (right < 0) else quotient\n\n"
-                      "def address_of(label, base_register, displacement, registers, data_labels):\n"
-                      "    if label is not None:\n"
-                      "        return data_labels[label] + displacement\n"
-                      "    return registers[base_register] + displacement\n\n"
-                      "def ensure_memory_range(memory, address, size):\n"
-                      "    if address < 0 or size < 0 or address + size > len(memory):\n"
-                      "        raise IndexError('SimpleASM memory access out of bounds')\n\n"
-                      "def read_memory(memory, address, size, signed=False):\n"
-                      "    ensure_memory_range(memory, address, size)\n"
-                      "    return int.from_bytes(memory[address:address + size], 'little', signed=signed)\n\n"
-                      "def write_memory(memory, address, value, size):\n"
-                      "    ensure_memory_range(memory, address, size)\n"
-                      "    mask = (1 << (size * 8)) - 1\n"
-                      "    memory[address:address + size] = (value & mask).to_bytes(size, 'little')\n\n"
-                      "def write_text(memory, address):\n"
-                      "    if address < 0 or address >= len(memory):\n"
-                      "        raise IndexError('SimpleASM text address out of bounds')\n"
-                      "    end = memory.find(b'\\0', address)\n"
-                      "    if end < 0:\n"
-                      "        end = len(memory)\n"
-                      "    sys.stdout.write(bytes(memory[address:end]).decode('utf-8'))\n\n"
-                      "def main():\n"
-                      "    registers = [0] * 17\n"
-                      "    memory = bytearray([";
-            for (std::size_t i = 0; i < memory.size(); ++i) {
+        void emitRuntime() {
+            script_ << "#!/usr/bin/env python3\n"
+                       "\"\"\"Generated Python emulator for a SimpleASM program.\"\"\"\n"
+                       "import sys\n\n"
+                       "MASK64 = (1 << 64) - 1\n\n"
+                       "def signed64(value):\n"
+                       "    value &= MASK64\n"
+                       "    return value - (1 << 64) if value & (1 << 63) else value\n\n"
+                       "def set_register(registers, index, value):\n"
+                       "    registers[index] = value & (3 if index == 16 else MASK64)\n\n"
+                       "def signed_divide(left, right):\n"
+                       "    left, right = signed64(left), signed64(right)\n"
+                       "    if right == 0:\n"
+                       "        raise ZeroDivisionError('SimpleASM signed division by zero')\n"
+                       "    if left == -(1 << 63) and right == -1:\n"
+                       "        return left\n"
+                       "    quotient = abs(left) // abs(right)\n"
+                       "    return -quotient if (left < 0) != (right < 0) else quotient\n\n"
+                       "def address_of(label, base_register, displacement, registers, data_labels):\n"
+                       "    if label is not None:\n"
+                       "        return data_labels[label] + displacement\n"
+                       "    return registers[base_register] + displacement\n\n"
+                       "def ensure_memory_range(memory, address, size):\n"
+                       "    if address < 0 or size < 0 or address + size > len(memory):\n"
+                       "        raise IndexError('SimpleASM memory access out of bounds')\n\n"
+                       "def read_memory(memory, address, size, signed=False):\n"
+                       "    ensure_memory_range(memory, address, size)\n"
+                       "    return int.from_bytes(memory[address:address + size], 'little', signed=signed)\n\n"
+                       "def write_memory(memory, address, value, size):\n"
+                       "    ensure_memory_range(memory, address, size)\n"
+                       "    mask = (1 << (size * 8)) - 1\n"
+                       "    memory[address:address + size] = (value & mask).to_bytes(size, 'little')\n\n"
+                       "def write_text(memory, address):\n"
+                       "    if address < 0 or address >= len(memory):\n"
+                       "        raise IndexError('SimpleASM text address out of bounds')\n"
+                       "    end = memory.find(b'\\0', address)\n"
+                       "    if end < 0:\n"
+                       "        end = len(memory)\n"
+                       "    sys.stdout.write(bytes(memory[address:end]).decode('utf-8'))\n\n";
+        }
+
+        void emitProgramState() {
+            script_ << "def main():\n"
+                       "    registers = [0] * 17\n"
+                       "    memory = bytearray([";
+            for (std::size_t i = 0; i < data_.size(); ++i) {
                 if (i != 0) {
-                    script << ", ";
+                    script_ << ", ";
                 }
-                script << static_cast<unsigned int>(memory[i]);
+                script_ << static_cast<unsigned int>(data_[i]);
             }
-            script << "])\n"
-                      "    data_labels = {\n";
-            for (const auto& label : dataLabels) {
-                script << "        " << pythonStringLiteral(label.first) << ": " << label.second << ",\n";
+            script_ << "])\n"
+                       "    data_labels = {\n";
+            for (const auto& label : dataLabels_) {
+                script_ << "        " << stringLiteral(label.first) << ": " << label.second << ",\n";
             }
-            script << "    }\n"
-                      "    code_labels = {\n";
-            for (const auto& label : codeLabels) {
-                script << "        " << pythonStringLiteral(label.first) << ": " << label.second << ",\n";
+            script_ << "    }\n"
+                       "    code_labels = {\n";
+            for (const auto& label : codeLabels_) {
+                script_ << "        " << stringLiteral(label.first) << ": " << label.second << ",\n";
             }
-            script << "    }\n"
-                      "    pc = 0\n"
-                      "    while 0 <= pc < " << program.codeSection.size() << ":\n";
-            if (program.codeSection.empty()) {
-                script << "        break\n";
-            } else {
-                for (std::size_t index = 0; index < program.codeSection.size(); ++index) {
-                    emitPythonInstruction(script, program.codeSection[index], index, codeLabels, dataLabels);
-                }
-                script << "        else:\n"
-                          "            raise RuntimeError('Invalid SimpleASM program counter: {}'.format(pc))\n";
-            }
-            script << "    print()\n"
-                      "    print('Return code (R0): {}'.format(registers[0]))\n"
-                      "    print('Final register values:')\n"
-                      "    for register_index in range(16):\n"
-                      "        print('  R{}: {}'.format(register_index, registers[register_index]))\n"
-                      "    print('  Rc: {}'.format(registers[16]))\n"
-                      "    print('Storage contents (hex): {}'.format(memory.hex()))\n"
-                      "    return registers[0] & 0xff\n\n"
-                      "if __name__ == '__main__':\n"
-                      "    sys.exit(main())\n";
+            script_ << "    }\n";
+        }
 
-            const std::string output = script.str();
-            std::vector<uint8_t> bytes;
-            bytes.reserve(output.size());
-            for (unsigned char byte : output) {
-                bytes.push_back(byte);
+        void buildCode() {
+            script_ << "    pc = 0\n"
+                       "    while 0 <= pc < " << program_.codeSection.size() << ":\n";
+            if (program_.codeSection.empty()) {
+                script_ << "        break\n";
+                return;
             }
-            return bytes;
+            for (std::size_t index = 0; index < program_.codeSection.size(); ++index) {
+                emitInstruction(program_.codeSection[index], index);
+            }
+            script_ << "        else:\n"
+                       "            raise RuntimeError('Invalid SimpleASM program counter: {}'.format(pc))\n";
+        }
+
+        void emitEpilogue() {
+            script_ << "    print()\n"
+                       "    print('Return code (R0): {}'.format(registers[0]))\n"
+                       "    print('Final register values:')\n"
+                       "    for register_index in range(16):\n"
+                       "        print('  R{}: {}'.format(register_index, registers[register_index]))\n"
+                       "    print('  Rc: {}'.format(registers[16]))\n"
+                       "    print('Storage contents (hex): {}'.format(memory.hex()))\n"
+                       "    return registers[0] & 0xff\n\n"
+                       "if __name__ == '__main__':\n"
+                       "    sys.exit(main())\n";
+        }
+
+        std::vector<uint8_t> buildScript() {
+            emitRuntime();
+            emitProgramState();
+            buildCode();
+            emitEpilogue();
+            const std::string output = script_.str();
+            return std::vector<uint8_t>(output.begin(), output.end());
+        }
+
+    public:
+        explicit PythonCodeGenerator(const Program& program) : program_(program) {}
+
+        std::vector<uint8_t> generate() {
+            buildData();
+            rejectStaticallyInvalidOperations();
+            buildCodeLabels();
+            return buildScript();
+        }
+};
+
+class PythonEmitter final : public Emitter {
+    public:
+        std::vector<uint8_t> emit(const Program& program) const override {
+            return PythonCodeGenerator(program).generate();
         }
 };
 
