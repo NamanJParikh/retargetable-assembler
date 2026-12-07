@@ -355,3 +355,18 @@ It is encouraging to see that asking AI to review the code and list issues it fi
 produces a lot of the same issues I found in code review and was concerned about 
 when testing, such as dead code and insufficient error parsing around `stoi` and
 `stoll`.
+
+### Final Polishes
+
+I decided to put Claude to work on pulling everything together: making all the testing
+airtight, resolving final bugs, cleaning up documentation, etc. The process went
+very quickly with me basically dumping the to-do list from my notes in and spinning
+up threads for each one. The productivity opened up a lot of doors for things I 
+previously wasn't prioritizing for the sake of time, like making a reference emulator
+based on the SPEC and adding CI on GitHub. 
+
+The main area where I had to give extra input / direction was for the documentation. 
+I wanted to make sure all the important designs were documented and often had to
+explicitly prompt to add a SPEC or README update to a PR. Nevertheless, it was definitely
+a lot easier to review the changes and get through a pile of PRs for bug fixes and 
+polishes because of the limited scope, making AI a great tool for this part in my opinion.
