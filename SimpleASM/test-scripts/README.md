@@ -47,6 +47,11 @@ expected results for a new fixture, run
 `python3 SimpleASM/test-scripts/spec_reference.py path/to/fixture.sasm` and
 review the output before saving it as `fixture.expected.json`.
 
+The `additional/program_*.sasm` fixtures are longer programs (number
+formatting, sorting and searching, a sieve, a small stack VM, register
+pressure, bit hashing, and signed arithmetic) that exercise many instructions
+together. They follow the same rules as the other fixtures.
+
 The suite also generates random, always-terminating programs that write
 every register first (biased towards
 the spilled registers R9-R15) and compares every emitter with
