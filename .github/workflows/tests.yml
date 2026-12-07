@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Parser and emitter suites (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [clang++, g++]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Lets Docker run linux/arm64 containers on this x86-64 runner, so the
+      # ARM runtime tests run alongside the native x86 ones.
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build the compiler
+        run: ${{ matrix.compiler }} -std=c++17 -O2 -Wall -Wextra SimpleASM/compiler.cpp -o SimpleASM/compile
+
+      - name: Parser suite
+        run: python3 SimpleASM/test-scripts/test_parser.py
+
+      - name: Emitter suite
+        run: |
+          set -o pipefail
+          python3 SimpleASM/test-scripts/test_emitters.py 2>&1 | tee emitter-tests.log
+          # The suite skips native runtime tests when Docker can't run a
+          # platform. In CI that would hide a broken backend, so fail instead.
+          if grep -q "native runtime tests were skipped" emitter-tests.log; then
+            echo "::error::Native runtime tests were skipped; Docker could not run every platform."
+            exit 1
+          fi
