@@ -19,7 +19,8 @@ instructions, executable formats, and testing techniques.
 - Conservative compile-time rejection of statically provable out-of-bounds
   memory/text accesses and division by a known zero divisor.
 
-The supported emitters are `python`, `x86`, and `arm`.
+The supported emitters are `python`, `x86`, and `arm`. IBM Z is listed as a
+future target but is not implemented yet.
 
 ## Build
 
