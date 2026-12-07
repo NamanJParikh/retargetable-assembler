@@ -27,16 +27,26 @@ python3 SimpleASM/test-scripts/test_emitters.py
 The combined harness reads its complete fixture corpus from
 `emitter-tests/shared/` and `emitter-tests/additional/`; it no longer reads
 fixtures from the separate emitter-specific directories. Each valid fixture is
-compiled and run through the Python, x86, and ARM emitters, comparing process
-status and program output. The x86 tests additionally compare final registers,
-condition state, and declared storage using x86 state snapshots, and normalize
-x86 native data addresses against Python byte offsets. ARM runtime tests use
-`linux/arm64` containers and compare observable behavior with the Python
-emulator. Paired Python reference scripts and x86 JSON snapshots remain as
-independent checks. Statically invalid accesses and division by zero must be
+compiled and run through the Python, x86, and ARM emitters. For both native
+targets the suite compares process status, standard output, and standard error
+with the Python emulator and the fixture's `.expected.json`, and it also
+compares final registers R0-R15, condition state, and declared storage using
+the target's state snapshot (`--x86-state-fd` or `--arm-state-fd`). Native
+register values that point into the executable's writable data segment are
+normalized to Python byte offsets before comparison. The `.expected.json`
+files are the independent reference both targets are checked against. Statically invalid accesses and division by zero must be
 rejected by all emitters. The suite also checks invalid memory widths and
 native-emitter register restrictions. Docker is required to execute generated ELF
-files; x86 tests use `linux/amd64` and ARM tests use `linux/arm64`.
+files; x86 tests use `linux/amd64` and ARM tests use `linux/arm64`. When Docker,
+or one of those platforms, is unavailable, the affected runtime tests are
+skipped and listed in a summary at the end of the run.
+
+To run the ARM tests, Docker must be able to start `linux/arm64` containers. On
+an arm64 host (Apple Silicon, AArch64 Linux) they run natively. On x86-64
+Linux, register QEMU emulation first, for example with
+`docker run --privileged --rm tonistiigi/binfmt --install arm64`. Confirm with
+`docker run --rm --platform linux/arm64 ubuntu:24.04 uname -m`, which should
+print `aarch64`. See the top-level README for more detail.
 
 For x86-64 ELF tests on macOS, run the generated executable in an `amd64` Linux
 container. `--x86-state-fd 3` enables a final-state snapshot on inherited file
